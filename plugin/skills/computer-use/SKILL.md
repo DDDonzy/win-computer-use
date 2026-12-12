@@ -15,7 +15,7 @@ description: Windows desktop GUI perception, capture, local vision/OCR, COM UIA,
    - Action confirmation: when `verify_region`, `img_ocr`, `img_diff`, or `win_info` already confirms success, continue directly to the next step instead of exporting an intermediate verification image.
    - When exporting an overview via `img_for_ai(..., max_dim=960)` + `return_image=True`, avoid also printing large raw `win_children`/`ui_tree`/pixel tables in the same turn.
 3. **Preview coordinate mapping & exports**:
-   - Pass `view=preview` (or `view=preview["view_id"]`) to `win_click`, `win_drag`, or `win_scroll` when using coordinates from an `img_for_ai` preview so scaling and crop offsets map automatically. Up to 4 previews/turn inline; extra stay on disk.
+   - Pass `view=preview` (or `view=preview["view_id"]`) to `win_click`, `win_drag`, or `win_scroll` when using coordinates from an `img_for_ai` preview so scaling and crop offsets map automatically. Capture (`win_capture`) and window (`win_list`/`win_info`) dicts can also be passed directly wherever `img_id` or `hwnd` is expected. Up to 4 previews/turn inline; extra stay on disk.
    - `path=None` uses session temp; explicit `path=` writes to any local path by default (restricted only if `--export-dir` is set), blocking `..`, symlinks, and overwrite unless `overwrite=True`. Use `sys_paths()` for `desktop`/`documents`/`downloads`/`home`/`temp`.
 4. **3-Tier Input (Background First)**:
    - **Tier 1 (UIA)**: `ui_invoke`, `ui_set_value` — focus-free, IME-immune, works behind other windows.

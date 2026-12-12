@@ -5,7 +5,8 @@ Windows desktop automation via two MCP tools:
 
 Guidance:
 - Prefer UIA (`ui_invoke`, `ui_set_value`) or default background mode (`mode="auto"`, optionally with `verify_region`) to avoid disrupting the user—background input and `PrintWindow` work even behind other windows; use `mode="foreground"` or `win_focus` when an app ignores background input or needs focus.
-- Keep `return_image=false` unless you need to visually inspect an `img_for_ai` preview; pass `view=preview` (or `view=preview["view_id"]`) when acting on preview coordinates so scaling and crop offsets map automatically. Batch multi-step logic in one call and keep stdout concise.
+- Keep `return_image=false` unless you need to visually inspect an `img_for_ai` preview. Batch multi-step logic in one call and keep stdout concise.
+- Shapes: `rect={x,y,w,h}`; `region=[x,y,w,h]`; `ui_tree` returns a flat list of node dicts. Pass `view=preview` when acting on preview coordinates (auto-maps scale/crop); capture and window dicts also work directly for `img_id` and `hwnd`.
 
 Functions (24):
 - Window & Launch: `win_list`, `win_info`, `win_children`, `win_focus`, `wait_for_window`, `app_launch`

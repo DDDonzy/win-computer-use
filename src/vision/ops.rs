@@ -32,7 +32,7 @@ pub(crate) fn resolve_region(
             if (x as u64) + (r.w as u64) > img_w as u64 || (y as u64) + (r.h as u64) > img_h as u64
             {
                 return Err(AppError::invalid_arg(format!(
-                    "Region [{}, {}, {}, {}] exceeds image bounds {}x{}",
+                    "Region [{}, {}, {}, {}] exceeds image bounds {}x{} (region uses [x, y, w, h], not [x1, y1, x2, y2])",
                     r.x, r.y, r.w, r.h, img_w, img_h
                 )));
             }
@@ -68,7 +68,7 @@ pub(crate) fn crop_rgba_slice(
     }
     if (x as u64) + (w as u64) > src_w as u64 || (y as u64) + (h as u64) > src_h as u64 {
         return Err(AppError::invalid_arg(format!(
-            "Crop [{x}, {y}, {w}, {h}] exceeds image bounds {src_w}x{src_h}"
+            "Crop [{x}, {y}, {w}, {h}] exceeds image bounds {src_w}x{src_h} (region uses [x, y, w, h], not [x1, y1, x2, y2])"
         )));
     }
 

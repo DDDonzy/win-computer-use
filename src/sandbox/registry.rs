@@ -440,7 +440,11 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         group: "capture",
         summary: "Save an in-memory image handle (or optional cropped region) losslessly as PNG to a path.",
         params: &[
-            req("img_id", ParamType::Str, "Source image handle ID."),
+            req(
+                "img_id",
+                ParamType::Str,
+                "Source image handle ID (or win_capture dict).",
+            ),
             opt(
                 "path",
                 ParamType::Str,
@@ -468,7 +472,11 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         group: "capture",
         summary: "Export a cropped/downscaled preview PNG and register a view_id for automatic coordinate inverse mapping.",
         params: &[
-            req("img_id", ParamType::Str, "Source image handle ID."),
+            req(
+                "img_id",
+                ParamType::Str,
+                "Source image handle ID (or win_capture dict).",
+            ),
             opt(
                 "region",
                 ParamType::Rect,
@@ -509,7 +517,11 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         group: "vision",
         summary: "Read [r, g, b, a] pixel value at (x, y) in an in-memory image handle.",
         params: &[
-            req("img_id", ParamType::Str, "Image handle ID."),
+            req(
+                "img_id",
+                ParamType::Str,
+                "Image handle ID (or win_capture dict).",
+            ),
             req("x", ParamType::U32, "Pixel X coordinate."),
             req("y", ParamType::U32, "Pixel Y coordinate."),
         ],
@@ -521,8 +533,16 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         group: "vision",
         summary: "Compare two equal-sized images and compute changed pixel ratio, mean delta, and bounding box.",
         params: &[
-            req("img_a", ParamType::Str, "Baseline image handle ID."),
-            req("img_b", ParamType::Str, "Comparison image handle ID."),
+            req(
+                "img_a",
+                ParamType::Str,
+                "Baseline image handle ID (or win_capture dict).",
+            ),
+            req(
+                "img_b",
+                ParamType::Str,
+                "Comparison image handle ID (or win_capture dict).",
+            ),
             opt(
                 "region",
                 ParamType::Rect,
@@ -544,7 +564,11 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         group: "vision",
         summary: "Find connected pixel clusters matching an [r, g, b] color within tolerance, optionally merging nearby fragments.",
         params: &[
-            req("img_id", ParamType::Str, "Image handle ID."),
+            req(
+                "img_id",
+                ParamType::Str,
+                "Image handle ID (or win_capture dict).",
+            ),
             req("rgb", ParamType::Rgb, "Target [r, g, b] color."),
             opt(
                 "tolerance",
@@ -585,7 +609,11 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         group: "vision",
         summary: "Run offline WinRT OCR on an image handle (optionally cropped to region) and return text/lines/words.",
         params: &[
-            req("img_id", ParamType::Str, "Image handle ID."),
+            req(
+                "img_id",
+                ParamType::Str,
+                "Image handle ID (or win_capture dict).",
+            ),
             opt(
                 "region",
                 ParamType::Rect,
@@ -612,7 +640,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "base_img_id",
                 ParamType::Str,
                 DefaultValue::None,
-                "Optional baseline image handle ID; captures one automatically if omitted.",
+                "Optional baseline image handle ID (or win_capture dict); captures one automatically if omitted.",
             ),
             opt(
                 "region",

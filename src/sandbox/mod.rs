@@ -1428,6 +1428,12 @@ fn contextual_error_hint(err: &ExecError, exec_state: &ExecutionState) -> Option
                 .to_string(),
         );
     }
+    if err.kind == "ModuleNotFoundError" && (msg.contains("'os'") || msg.contains("'pathlib'")) {
+        return Some(
+            "Filesystem stdlib modules are unavailable; join paths as plain strings (e.g. f\"{sys_paths()['desktop']}\\\\file.png\")."
+                .to_string(),
+        );
+    }
     if err.kind == "timeout" && has_possible_effects {
         return Some(
             "Execution timed out after a side-effecting action may have started. Inspect current window state before retrying instead of blindly repeating the script."

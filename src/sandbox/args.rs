@@ -166,6 +166,19 @@ impl<'a> ArgExtractor<'a> {
         }
     }
 
+    /// Accepts either an `img_id` string or a capture/preview dict containing `"img_id"`.
+    pub fn req_img_id(&mut self, name: &str) -> AppResult<String> {
+        let v = self.req_raw(name, ParamType::Str)?;
+        extract_img_id(v, name).map_err(|e| self.with_sig(e))
+    }
+
+    /// Accepts either an optional `img_id` string or a capture/preview dict containing `"img_id"`.
+    pub fn opt_img_id(&mut self, name: &str) -> AppResult<Option<String>> {
+        let (val, _) = self.opt_non_none(name, ParamType::Str)?;
+        val.map(|v| extract_img_id(v, name).map_err(|e| self.with_sig(e)))
+            .transpose()
+    }
+
     /// Accepts either a `view_id` string or the preview dict returned by `img_for_ai(...)`.
     pub fn opt_view_id(&mut self, name: &str) -> AppResult<Option<String>> {
         let (val, _) = self.opt_non_none(name, ParamType::Str)?;
@@ -354,6 +367,28 @@ fn extract_bool(obj: &SandboxValue, name: &str) -> AppResult<bool> {
     })
 }
 
+fn extract_img_id(obj: &SandboxValue, name: &str) -> AppResult<String> {
+    match obj {
+        SandboxValue::Str(s) => Ok(s.clone()),
+        SandboxValue::Dict(entries) => {
+            for (k, v) in entries {
+                if matches!(k, SandboxValue::Str(ks) if ks == "img_id")
+                    && let SandboxValue::Str(id) = v
+                {
+                    return Ok(id.clone());
+                }
+            }
+            Err(AppError::invalid_arg(format!(
+                "'{name}' dict missing string 'img_id' field"
+            )))
+        }
+        _ => Err(AppError::invalid_arg(format!(
+            "'{name}' must be an img_id str or capture dict, got {}",
+            obj.type_name()
+        ))),
+    }
+}
+
 fn extract_hwnd(obj: &SandboxValue, name: &str) -> AppResult<isize> {
     match obj {
         SandboxValue::Int(i) => Ok(*i as isize),
@@ -367,8 +402,18 @@ fn extract_hwnd(obj: &SandboxValue, name: &str) -> AppResult<isize> {
             }
         }
         SandboxValue::Str(s) => parse_hwnd_str(s),
+        SandboxValue::Dict(entries) => {
+            for (k, v) in entries {
+                if matches!(k, SandboxValue::Str(ks) if ks == "hwnd") {
+                    return extract_hwnd(v, name);
+                }
+            }
+            Err(AppError::invalid_arg(format!(
+                "'{name}' dict missing 'hwnd' field"
+            )))
+        }
         _ => Err(AppError::invalid_arg(format!(
-            "'{name}' must be an int or hex/dec str HWND, got {}",
+            "'{name}' must be an int, hex/dec str, or dict containing 'hwnd', got {}",
             obj.type_name()
         ))),
     }

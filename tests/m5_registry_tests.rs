@@ -432,6 +432,66 @@ win_click(0x9999, 1, 1, view=prev)
     for p in &out_dict_view.images {
         let _ = std::fs::remove_file(&p.path);
     }
+
+    // 6. Passing capture/preview dicts directly to img_* functions extracts img_id seamlessly
+    let out_dict_img = exec_ok(
+        &mut session,
+        &format!(
+            r#"
+cap = {{"img_id": "{id}"}}
+prev_from_dict = img_for_ai(cap, max_dim=16)
+px = img_pixel(cap, 0, 0)
+diff = img_diff(cap, prev_from_dict)
+col = img_find_color(cap, [10, 20, 30], tolerance=0)
+{{"px": px, "changed": diff["changed_pixels"], "count": col["count"]}}
+"#,
+            id = img.img_id
+        ),
+    );
+    let dict_img_val = out_dict_img.result.unwrap();
+    assert_eq!(dict_img_val["px"], json!([10, 20, 30, 255]));
+    assert_eq!(dict_img_val["changed"], json!(0));
+    assert_eq!(dict_img_val["count"], json!(256));
+    for p in &out_dict_img.images {
+        let _ = std::fs::remove_file(&p.path);
+    }
+
+    // 7. Passing a window dict directly to hwnd extracts hwnd (reaches window lookup, not type error)
+    let out_dict_hwnd = exec_raw(&mut session, r#"win_info({"hwnd": 0x9999})"#);
+    assert!(!out_dict_hwnd.ok);
+    let hwnd_err = &out_dict_hwnd.error.as_ref().unwrap().message;
+    assert!(
+        !hwnd_err.contains("must be an int"),
+        "Expected window dict to extract hwnd cleanly, got: {hwnd_err}"
+    );
+
+    // 8. Out-of-bounds region reminds caller that region uses [x, y, w, h]
+    let out_bad_region = exec_raw(
+        &mut session,
+        &format!(
+            r#"img_for_ai("{id}", region=[10, 10, 15, 15])"#,
+            id = img.img_id
+        ),
+    );
+    assert!(!out_bad_region.ok);
+    let region_err = &out_bad_region.error.as_ref().unwrap().message;
+    assert!(
+        region_err.contains("region uses [x, y, w, h]"),
+        "Expected [x, y, w, h] hint in region error, got: {region_err}"
+    );
+
+    // 9. Blocked import os stays ModuleNotFoundError and includes a plain-string path hint
+    let out_os = exec_raw(&mut session, "import os");
+    assert!(!out_os.ok);
+    let os_err = out_os.error.as_ref().unwrap();
+    assert_eq!(os_err.kind, "ModuleNotFoundError");
+    assert!(
+        os_err
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("sys_paths()")),
+        "Expected sys_paths() hint on blocked import os, got: {os_err:?}"
+    );
 }
 
 // ============================================================================

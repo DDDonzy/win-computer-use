@@ -45,7 +45,7 @@ pub(crate) fn dispatch(
             serialize_to_json(&cap)
         }
         HostFunction::ImgSave => {
-            let img_id = ext.req_str("img_id")?;
+            let img_id = ext.req_img_id("img_id")?;
             let path = ext.opt_str("path")?;
             let region = ext.opt_rect("region")?;
             let overwrite = ext.default_bool("overwrite")?;
@@ -67,7 +67,7 @@ pub(crate) fn dispatch(
             }))
         }
         HostFunction::ImgForAi => {
-            let img_id = ext.req_str("img_id")?;
+            let img_id = ext.req_img_id("img_id")?;
             let region = ext.opt_rect("region")?;
             let max_dim = ext.default_u32("max_dim")?;
             let path = ext.opt_str("path")?;
@@ -89,7 +89,7 @@ pub(crate) fn dispatch(
             serialize_to_json(&preview)
         }
         HostFunction::ImgPixel => {
-            let img_id = ext.req_str("img_id")?;
+            let img_id = ext.req_img_id("img_id")?;
             let x = ext.req_u32_rounded("x")?;
             let y = ext.req_u32_rounded("y")?;
             ext.finish()?;
@@ -98,8 +98,8 @@ pub(crate) fn dispatch(
             Ok(json!([r, g, b, a]))
         }
         HostFunction::ImgDiff => {
-            let img_a_id = ext.req_str("img_a")?;
-            let img_b_id = ext.req_str("img_b")?;
+            let img_a_id = ext.req_img_id("img_a")?;
+            let img_b_id = ext.req_img_id("img_b")?;
             let region = ext.opt_rect("region")?;
             let threshold = ext.default_u8("threshold")?;
             ext.finish()?;
@@ -109,7 +109,7 @@ pub(crate) fn dispatch(
             serialize_to_json(&diff)
         }
         HostFunction::ImgFindColor => {
-            let img_id = ext.req_str("img_id")?;
+            let img_id = ext.req_img_id("img_id")?;
             let rgb = ext.req_rgb("rgb")?;
             let tolerance = ext.default_u8("tolerance")?;
             let region = ext.opt_rect("region")?;
@@ -130,7 +130,7 @@ pub(crate) fn dispatch(
             serialize_to_json(&res)
         }
         HostFunction::ImgOcr => {
-            let img_id = ext.req_str("img_id")?;
+            let img_id = ext.req_img_id("img_id")?;
             let region = ext.opt_rect("region")?;
             let lang = ext.opt_str("lang")?;
             ext.finish()?;
@@ -148,7 +148,7 @@ pub(crate) fn dispatch(
         }
         HostFunction::WaitForChange => {
             let hwnd = ext.req_hwnd("hwnd")?;
-            let base_img_id = ext.opt_str("base_img_id")?;
+            let base_img_id = ext.opt_img_id("base_img_id")?;
             let region = ext.opt_rect("region")?;
             let threshold = ext.default_u8("threshold")?;
             let min_pixels = ext.default_u64("min_pixels")?;
