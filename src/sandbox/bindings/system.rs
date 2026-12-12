@@ -46,25 +46,18 @@ pub fn render_help_payload(
     let mut functions = Map::new();
     for spec in HOST_FUNCTIONS {
         let sig = spec.render_signature();
-        let entry = json!({
-            "name": spec.name,
-            "signature": sig,
-            "summary": spec.summary,
-        });
         groups
             .entry(spec.group.to_string())
             .or_insert_with(|| Value::Array(Vec::new()))
             .as_array_mut()
             .expect("group value is array")
-            .push(entry);
+            .push(Value::String(spec.name.to_string()));
 
         functions.insert(
             spec.name.to_string(),
             json!({
-                "group": spec.group,
                 "signature": sig,
                 "summary": spec.summary,
-                "returns": spec.returns,
             }),
         );
     }
@@ -73,7 +66,7 @@ pub fn render_help_payload(
         "count": HOST_FUNCTIONS.len(),
         "max_turn_ms": max_turn_ms,
         "max_inline_images": max_inline_images,
-        "usage": "Optional: call help('fn_name') for full parameter specs, defaults, and return fields.",
+        "usage": "Call help('fn_name') for full parameter specs, defaults, and return fields; read MCP resource computer-use://guide for workflows.",
         "groups": Value::Object(groups),
         "functions": Value::Object(functions),
     }))
