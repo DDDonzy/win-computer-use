@@ -166,6 +166,30 @@ impl<'a> ArgExtractor<'a> {
         }
     }
 
+    /// Accepts either a `view_id` string or the preview dict returned by `img_for_ai(...)`.
+    pub fn opt_view_id(&mut self, name: &str) -> AppResult<Option<String>> {
+        let (val, _) = self.opt_non_none(name, ParamType::Str)?;
+        match val {
+            None => Ok(None),
+            Some(SandboxValue::Str(s)) => Ok(Some(s.clone())),
+            Some(SandboxValue::Dict(entries)) => {
+                for (k, v) in entries {
+                    if matches!(k, SandboxValue::Str(ks) if ks == "view_id")
+                        && let SandboxValue::Str(id) = v
+                    {
+                        return Ok(Some(id.clone()));
+                    }
+                }
+                Err(self.with_sig(AppError::invalid_arg(format!(
+                    "Expected '{name}' to be a view_id string or preview dict containing 'view_id'"
+                ))))
+            }
+            Some(_) => Err(self.with_sig(AppError::invalid_arg(format!(
+                "Expected '{name}' to be a view_id string or preview dict"
+            )))),
+        }
+    }
+
     pub fn opt_bool(&mut self, name: &str) -> AppResult<Option<bool>> {
         let (val, _) = self.opt_non_none(name, ParamType::Bool)?;
         val.map(|v| extract_bool(v, name).map_err(|e| self.with_sig(e)))

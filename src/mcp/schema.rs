@@ -32,7 +32,7 @@ pub fn tools_list_payload() -> Value {
         "tools": [
             {
                 "name": "computer_capabilities",
-                "description": "Read-only self-check of DPI awareness, monitor topology, desktop session (WinSta0\\Default), foreground IME state, available WinRT OCR languages, supported input tiers, runtime limits, and current sandbox session state. Never captures or reads screen pixels.",
+                "description": "Inspect Windows displays/DPI, OCR languages, and session status (read-only; never captures pixels).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -50,14 +50,14 @@ pub fn tools_list_payload() -> Value {
             },
             {
                 "name": "computer_exec",
-                "description": "Execute Python-syntax Windows desktop automation in a persistent in-process sandbox (variables, img_id, and view_id persist until reset_session=true; import time; time.sleep(s) is cancellable).\n\nRules:\n- Background first: prefer Tier 1 UIA (ui_invoke, ui_set_value) or Tier 2 background (mode=\"auto\", optionally with verify_region). Never call win_focus or mode=\"foreground\" upfront, even if win_info reports occluded=True (PrintWindow and Tier 2 background input work behind covering windows); escalate to foreground only if background has no effect or for modifier hotkeys.\n- Keep return_image=false by default: prefer programmatic checks (ui_tree, img_ocr, img_find_color, verify_region), batch multi-step logic in one script, and keep stdout concise (6 KB cap).\n- Always pass view=preview[\"view_id\"] on win_click/win_drag/win_scroll when using preview coordinates from img_for_ai.\n- On user_aborted (physical Esc pressed), stop immediately without retrying, report what ran, and wait for user instruction.\n\n24 host functions:\n- Window & Launch: win_list, win_info, win_children, win_focus, wait_for_window, app_launch\n- Capture & Vision: win_capture, img_save, img_for_ai, img_pixel, img_diff, img_find_color, img_ocr, wait_for_change\n- UIA & Input & System: ui_tree, ui_invoke, ui_set_value, win_click, win_drag, win_scroll, win_press, win_type, sys_paths, help\n\nRead MCP resource computer-use://guide for full workflows/signatures, or call help() / help(\"fn\") inside computer_exec.",
+                "description": "Run Python code to inspect and automate Windows desktop apps (variables and image handles persist across calls until reset_session=true; time.sleep is cancellable).\n\n- Prefer UIA (ui_invoke, ui_set_value) or default background mode (mode=\"auto\", optionally with verify_region) to avoid disrupting the user—background input and PrintWindow work even behind other windows; use mode=\"foreground\" or win_focus when an app ignores background input or needs focus.\n- Keep return_image=false unless you need to visually inspect an img_for_ai preview; pass view=preview when acting on preview coordinates so scaling and crop offsets map automatically. Batch multi-step logic in one call and keep stdout concise.\n\nFunctions (24):\n- Window & Launch: win_list, win_info, win_children, win_focus, wait_for_window, app_launch\n- Capture & Vision: win_capture, img_save, img_for_ai, img_pixel, img_diff, img_find_color, img_ocr, wait_for_change\n- UIA, Input & System: ui_tree, ui_invoke, ui_set_value, win_click, win_drag, win_scroll, win_press, win_type, sys_paths, help\n\nRead MCP resource computer-use://guide or call help() / help(\"fn\") for full signatures and workflows.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "code": { "type": "string", "description": "Python-syntax script to execute in persistent session." },
+                        "code": { "type": "string", "description": "Python script to execute." },
                         "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 30000 },
                         "return_image": { "type": "boolean", "default": false, "description": "Attach PNG previews from img_for_ai() as inline MCP image blocks in addition to disk paths." },
-                        "reset_session": { "type": "boolean", "default": false, "description": "Clear persistent Python state and image/view registries before executing." }
+                        "reset_session": { "type": "boolean", "default": false, "description": "Clear persisted Python variables and image handles before running." }
                     },
                     "required": ["code"]
                 },

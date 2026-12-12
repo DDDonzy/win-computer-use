@@ -3,26 +3,25 @@ name: computer-use
 description: Windows desktop GUI perception, capture, local vision/OCR, COM UIA, and 3-tier input automation via computer_capabilities and computer_exec. Use when inspecting or controlling visible Windows desktop applications.
 ---
 
-# Win Computer Use Skill
+# Win Computer Use Guide
 
-`computer_capabilities` runs a read-only check (DPI, monitors, `WinSta0\Default`, IME, WinRT OCR, tiers, limits, session status) without reading screen pixels. `computer_exec` runs persistent Python desktop automation (`img_id`, `view_id`, and variables persist until `reset_session=True`; `import time; time.sleep(s)` is cancellable; `help()` / `help("fn")` inspect full specs).
+`computer_capabilities` inspects Windows displays/DPI, OCR languages, and session status (read-only; never captures pixels). `computer_exec` runs Python code to inspect and automate Windows desktop apps (`img_id`, `view_id`, and variables persist across calls until `reset_session=true`; `import time; time.sleep(s)` is cancellable; `help()` / `help("fn")` inspect exact parameter specs).
 
 ## Core Workflow
 
-1. **Batch multi-step logic in one script**: Chain locate → act → wait/verify in one `computer_exec`. Use `wait_for_window`, `wait_for_change`, or `verify_region` instead of blind sleeps. Keep `stdout` concise (capped at 6 KB—filter/summarize in Python instead of printing full trees or pixel loops).
+1. **Batch multi-step logic in one call**: Chain locate → act → wait/verify in one `computer_exec`. Use `wait_for_window`, `wait_for_change`, or `verify_region` instead of blind sleeps. Keep `stdout` concise—filter and summarize in Python instead of printing full trees or pixel loops.
 2. **Avoid redundant screenshots and double-dumping**:
    - Standard controls / dialogs: use `ui_tree(hwnd, interactive_only=True)` or `control_types=["Edit", "Button"]` + `ui_set_value` / `ui_invoke` directly—no screenshot needed.
-   - Action confirmation: when `verify_region`, `img_ocr`, `img_diff`, or `win_info` already confirms success, chain straight into the next step instead of exporting an intermediate verification image.
-   - When you DO export an overview image via `img_for_ai(..., max_dim=960)` + `return_image=True`, do not also dump huge raw `win_children`/`ui_tree`/pixel tables in the same turn.
-3. **Preview `view=` mapping & exports**:
-   - Pass `view=preview["view_id"]` to `win_click`, `win_drag`, or `win_scroll` when using preview coordinates. Up to 4 previews/turn inline; extra stay on disk.
+   - Action confirmation: when `verify_region`, `img_ocr`, `img_diff`, or `win_info` already confirms success, continue directly to the next step instead of exporting an intermediate verification image.
+   - When exporting an overview via `img_for_ai(..., max_dim=960)` + `return_image=True`, avoid also printing large raw `win_children`/`ui_tree`/pixel tables in the same turn.
+3. **Preview coordinate mapping & exports**:
+   - Pass `view=preview` (or `view=preview["view_id"]`) to `win_click`, `win_drag`, or `win_scroll` when using coordinates from an `img_for_ai` preview so scaling and crop offsets map automatically. Up to 4 previews/turn inline; extra stay on disk.
    - `path=None` uses session temp; explicit `path=` writes to any local path by default (restricted only if `--export-dir` is set), blocking `..`, symlinks, and overwrite unless `overwrite=True`. Use `sys_paths()` for `desktop`/`documents`/`downloads`/`home`/`temp`.
-4. **3-Tier Input & `Esc` Stop (Background First)**:
+4. **3-Tier Input (Background First)**:
    - **Tier 1 (UIA)**: `ui_invoke`, `ui_set_value` — focus-free, IME-immune, works behind other windows.
-   - **Tier 2 (Win32 Background — Default)**: Keep `mode="auto"` on `win_click`, `win_drag`, `win_scroll`, `win_type`, and single-key `win_press`. Pass `verify_region=[x,y,w,h]` on `win_click`/`win_drag`/`win_press` to verify change and auto-fallback to Tier 3 foreground only if background had no effect. **Never call `win_focus` or `mode="foreground"` preemptively—even if `win_info` shows `occluded=True`** (`PrintWindow` and Tier 2 background input work behind covering windows).
-   - **Tier 3 (Foreground Fallback Only)**: Use `mode="foreground"` only after background had no effect, to restore a minimized window, or when preview came from `"screen_bitblt"`; `win_press` auto-escalates modifier chords (e.g. `"ctrl+s"`) with staged key pacing and restores focus afterward.
+   - **Tier 2 (Win32 Background — Default)**: `mode="auto"` on `win_click`, `win_drag`, `win_scroll`, `win_type`, and single-key `win_press` works even when `win_info` reports `occluded=True` (`PrintWindow` and background messages work behind covering windows). Pass `verify_region=[x,y,w,h]` on `win_click`/`win_drag`/`win_press` to verify change and auto-fallback to Tier 3 foreground if background had no effect.
+   - **Tier 3 (Foreground)**: Use `mode="foreground"` or `win_focus` when an app ignores background input, needs foreground focus, is minimized, or when a preview came from `"screen_bitblt"`; `win_press` auto-escalates modifier chords (e.g. `"ctrl+s"`) with staged key pacing and restores focus afterward.
    - **Target by `hwnd`**: Pass `expected_title` only when asserting a specific dialog title.
-   - **`Esc` stop**: Physical `Esc` during execution immediately aborts, releases held inputs, restores focus/IME, and returns `user_aborted` (stateless—no lock or popup). Stop immediately and wait for the user's next instruction.
 
 ## Safety Notes
 

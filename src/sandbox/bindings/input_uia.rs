@@ -231,7 +231,7 @@ pub(crate) fn dispatch(
             let button = ext.default_str("button")?;
             let clicks = ext.default_u32("clicks")?;
             let mode = ext.default_str("mode")?;
-            let view = ext.opt_str("view")?;
+            let view = ext.opt_view_id("view")?;
             let expected_title = ext.opt_str("expected_title")?;
             let verify_region = ext.opt_rect("verify_region")?;
             ext.finish()?;
@@ -320,7 +320,7 @@ pub(crate) fn dispatch(
             let steps = ext.default_u32("steps")?;
             let step_delay_ms = ext.default_u64("step_delay_ms")?;
             let mode = ext.default_str("mode")?;
-            let view = ext.opt_str("view")?;
+            let view = ext.opt_view_id("view")?;
             let expected_title = ext.opt_str("expected_title")?;
             let verify_region = ext.opt_rect("verify_region")?;
             ext.finish()?;
@@ -414,7 +414,7 @@ pub(crate) fn dispatch(
             let delta_y = ext.default_i32("delta_y")?;
             let delta_x = ext.default_i32("delta_x")?;
             let mode = ext.default_str("mode")?;
-            let view = ext.opt_str("view")?;
+            let view = ext.opt_view_id("view")?;
             let expected_title = ext.opt_str("expected_title")?;
             ext.finish()?;
 

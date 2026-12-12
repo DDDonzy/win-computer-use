@@ -407,6 +407,31 @@ fn r8_help_builtin_overview_single_fn_and_error_signatures() {
         "Expected rendered signature '{}' in error: {msg}",
         win_drag_spec.render_signature()
     );
+
+    // 5. Passing a preview dict directly to view= extracts view_id seamlessly
+    let img = session
+        .images_mut()
+        .insert(make_solid(16, 16, [10, 20, 30, 255]))
+        .unwrap();
+    let out_dict_view = exec_raw(
+        &mut session,
+        &format!(
+            r#"
+prev = img_for_ai("{id}", max_dim=16)
+win_click(0x9999, 1, 1, view=prev)
+"#,
+            id = img.img_id
+        ),
+    );
+    assert!(!out_dict_view.ok);
+    let dict_err = &out_dict_view.error.as_ref().unwrap().message;
+    assert!(
+        dict_err.contains("view_hwnd_mismatch"),
+        "Expected view=preview dict to resolve view_id and reach hwnd check, got: {dict_err}"
+    );
+    for p in &out_dict_view.images {
+        let _ = std::fs::remove_file(&p.path);
+    }
 }
 
 // ============================================================================

@@ -1,17 +1,15 @@
-Windows desktop GUI perception, capture, local vision/OCR, COM UIA, and 3-tier input automation via two MCP tools:
+Windows desktop automation via two MCP tools:
 
-- `computer_capabilities`: read-only check of DPI awareness, monitors, `WinSta0\Default`, foreground IME, WinRT OCR languages, tiers, runtime limits, and session status (never captures pixels).
-- `computer_exec`: persistent Python-syntax sandbox (`img_id`, `view_id`, and variables persist until `reset_session=True`; `import time; time.sleep(s)` is cancellable).
+- `computer_capabilities`: inspect Windows displays/DPI, OCR languages, and session status (read-only; never captures pixels).
+- `computer_exec`: run Python code to inspect and automate Windows desktop apps (variables and image handles persist across calls until `reset_session=true`; `time.sleep` is cancellable).
 
-Key rules:
-1. Stay non-intrusive (background first): prefer Tier 1 UIA (`ui_invoke`, `ui_set_value`) or Tier 2 background (`mode="auto"`, optionally with `verify_region` for automatic fallback). Never call `win_focus` or `mode="foreground"` upfront—even when `win_info` reports `occluded=True` (`PrintWindow` and Tier 2 background input work behind covering windows). Escalate to foreground only if background has no effect or for modifier hotkeys.
-2. Keep `return_image=False` by default: prefer programmatic checks (`ui_tree`, `img_ocr`, `img_find_color`, `verify_region`) and batch multi-step logic in one script; keep stdout concise (6 KB cap).
-3. Always pass `view=preview["view_id"]` on `win_click`, `win_drag`, or `win_scroll` when using coordinates from `img_for_ai`.
-4. Respect `Esc` user stop: if `computer_exec` returns `user_aborted`, the user pressed `Esc` to abort this run—stop immediately, do NOT retry, report what ran, and wait for the user's next instruction.
+Guidance:
+- Prefer UIA (`ui_invoke`, `ui_set_value`) or default background mode (`mode="auto"`, optionally with `verify_region`) to avoid disrupting the user—background input and `PrintWindow` work even behind other windows; use `mode="foreground"` or `win_focus` when an app ignores background input or needs focus.
+- Keep `return_image=false` unless you need to visually inspect an `img_for_ai` preview; pass `view=preview` (or `view=preview["view_id"]`) when acting on preview coordinates so scaling and crop offsets map automatically. Batch multi-step logic in one call and keep stdout concise.
 
-24 host functions inside `computer_exec`:
+Functions (24):
 - Window & Launch: `win_list`, `win_info`, `win_children`, `win_focus`, `wait_for_window`, `app_launch`
 - Capture & Vision: `win_capture`, `img_save`, `img_for_ai`, `img_pixel`, `img_diff`, `img_find_color`, `img_ocr`, `wait_for_change`
-- UIA & Input & System: `ui_tree`, `ui_invoke`, `ui_set_value`, `win_click`, `win_drag`, `win_scroll`, `win_press`, `win_type`, `sys_paths`, `help`
+- UIA, Input & System: `ui_tree`, `ui_invoke`, `ui_set_value`, `win_click`, `win_drag`, `win_scroll`, `win_press`, `win_type`, `sys_paths`, `help`
 
-Call `help()` or `help("fn_name")` inside `computer_exec`, or read MCP resource `computer-use://guide`, for complete signatures, defaults, and workflows.
+Read MCP resource `computer-use://guide` or call `help()` / `help("fn")` inside `computer_exec` for full signatures and workflows.

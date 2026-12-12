@@ -11,9 +11,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const MAX_JSON_DEPTH: usize = 64;
-pub(crate) const MAX_STDOUT_BYTES: usize = 6 * 1024;
+pub(crate) const MAX_STDOUT_BYTES: usize = 8 * 1024;
 pub(crate) const STDOUT_TRUNCATED_SUFFIX: &str =
-    "\n...[stdout truncated at 6KB; filter/summarize in Python]";
+    "\n...[stdout truncated; filter/summarize in Python]";
 
 /// Engine-agnostic value carrier for arguments passed from Python into host bindings.
 #[derive(Debug, Clone, PartialEq)]

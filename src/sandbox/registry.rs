@@ -809,7 +809,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "view",
                 ParamType::Str,
                 DefaultValue::None,
-                "Preview view_id from img_for_ai for inverse mapping.",
+                "Preview dict or view_id from img_for_ai for inverse mapping.",
             ),
             opt(
                 "expected_title",
@@ -865,7 +865,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "view",
                 ParamType::Str,
                 DefaultValue::None,
-                "Preview view_id from img_for_ai for inverse mapping.",
+                "Preview dict or view_id from img_for_ai for inverse mapping.",
             ),
             opt(
                 "expected_title",
@@ -913,7 +913,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "view",
                 ParamType::Str,
                 DefaultValue::None,
-                "Preview view_id from img_for_ai for inverse mapping.",
+                "Preview dict or view_id from img_for_ai for inverse mapping.",
             ),
             opt(
                 "expected_title",
@@ -1001,7 +1001,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::Help,
         name: "help",
         group: "system",
-        summary: "Inspect available computer_exec sandbox functions, signatures, defaults, and runtime limits.",
+        summary: "Inspect available computer_exec functions, signatures, defaults, and runtime limits.",
         params: &[opt(
             "name",
             ParamType::Str,
