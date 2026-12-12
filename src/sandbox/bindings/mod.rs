@@ -300,7 +300,8 @@ pub(crate) fn dispatch_host_call(
             exec_state,
         ),
 
-        HostFunction::WinCapture
+        HostFunction::Snap
+        | HostFunction::WinCapture
         | HostFunction::ImgSave
         | HostFunction::ImgForAi
         | HostFunction::ImgPixel

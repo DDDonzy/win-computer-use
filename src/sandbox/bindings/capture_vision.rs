@@ -26,6 +26,37 @@ pub(crate) fn dispatch(
     views: &mut ViewRegistry,
 ) -> AppResult<Value> {
     match func {
+        HostFunction::Snap => {
+            let hwnd = ext.req_hwnd("hwnd")?;
+            let region = ext.opt_rect("region")?;
+            let max_dim = ext.default_u32("max_dim")?;
+            let path = ext.opt_str("path")?;
+            let overwrite = ext.default_bool("overwrite")?;
+            ext.finish()?;
+            let cap = capture::win_capture_with_options(
+                images,
+                hwnd,
+                None,
+                false,
+                "auto",
+                storage_ctx.allow_screen_fallback,
+                deadline,
+                cancel,
+            )?;
+            let preview = image_store::img_for_ai_with_options(
+                images,
+                views,
+                &cap.img_id,
+                region,
+                max_dim,
+                path.as_deref(),
+                None,
+                overwrite,
+                Some(storage_ctx.previews_dir),
+                Some(storage_ctx.allowed_roots),
+            )?;
+            serialize_to_json(&preview)
+        }
         HostFunction::WinCapture => {
             let hwnd = ext.req_hwnd("hwnd")?;
             let region = ext.opt_rect("region")?;

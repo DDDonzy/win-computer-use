@@ -138,6 +138,25 @@ fn record_action_telemetry(
     record_completed_action(exec_state, res);
 }
 
+fn wait_post_action(
+    wait_ms: u64,
+    deadline: Instant,
+    timeout_ms: u64,
+    cancel: &CancelToken,
+    esc_seq_at_start: u64,
+) -> AppResult<()> {
+    if wait_ms == 0 {
+        return Ok(());
+    }
+    sleep_bounded_checking_esc(
+        Duration::from_millis(wait_ms),
+        deadline,
+        timeout_ms,
+        cancel,
+        esc_seq_at_start,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     func: HostFunction,
@@ -181,6 +200,7 @@ pub(crate) fn dispatch(
             let automation_id = ext.opt_str("automation_id")?;
             let control_type = ext.opt_str("control_type")?;
             let expected_title = ext.opt_str("expected_title")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
             ext.finish()?;
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
@@ -196,6 +216,13 @@ pub(crate) fn dispatch(
             )?;
             telemetry.actions_count += 1;
             record_completed_action(exec_state, &res);
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
             serialize_to_json(&res)
         }
         HostFunction::UiSetValue => {
@@ -206,6 +233,7 @@ pub(crate) fn dispatch(
             let automation_id = ext.opt_str("automation_id")?;
             let control_type = ext.opt_str("control_type")?;
             let expected_title = ext.opt_str("expected_title")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
             ext.finish()?;
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
@@ -222,6 +250,13 @@ pub(crate) fn dispatch(
             )?;
             telemetry.actions_count += 1;
             record_completed_action(exec_state, &res);
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
             serialize_to_json(&res)
         }
         HostFunction::WinClick => {
@@ -234,6 +269,7 @@ pub(crate) fn dispatch(
             let view = ext.opt_view_id("view")?;
             let expected_title = ext.opt_str("expected_title")?;
             let verify_region = ext.opt_rect("verify_region")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
             ext.finish()?;
 
             let parsed_mode = input::parse_input_mode(&mode)?;
@@ -308,6 +344,13 @@ pub(crate) fn dispatch(
                 res.verified = Some(verified);
                 res.changed_pixels = Some(changed_px);
             }
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
             serialize_to_json(&res)
         }
         HostFunction::WinDrag => {
@@ -323,6 +366,7 @@ pub(crate) fn dispatch(
             let view = ext.opt_view_id("view")?;
             let expected_title = ext.opt_str("expected_title")?;
             let verify_region = ext.opt_rect("verify_region")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
             ext.finish()?;
 
             let parsed_mode = input::parse_input_mode(&mode)?;
@@ -405,6 +449,13 @@ pub(crate) fn dispatch(
                 res.verified = Some(verified);
                 res.changed_pixels = Some(changed_px);
             }
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
             serialize_to_json(&res)
         }
         HostFunction::WinScroll => {
@@ -416,6 +467,7 @@ pub(crate) fn dispatch(
             let mode = ext.default_str("mode")?;
             let view = ext.opt_view_id("view")?;
             let expected_title = ext.opt_str("expected_title")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
             ext.finish()?;
 
             let parsed_mode = input::parse_input_mode(&mode)?;
@@ -447,6 +499,13 @@ pub(crate) fn dispatch(
                 telemetry.takeover_ms = telemetry.takeover_ms.saturating_add(res.takeover_ms);
             }
             record_completed_action(exec_state, &res);
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
             serialize_to_json(&res)
         }
         HostFunction::WinPress => {
@@ -456,6 +515,7 @@ pub(crate) fn dispatch(
             let force_ime_off = ext.default_bool("force_ime_off")?;
             let expected_title = ext.opt_str("expected_title")?;
             let verify_region = ext.opt_rect("verify_region")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
             ext.finish()?;
             let parsed_mode = input::parse_input_mode(&mode)?;
             if no_foreground {
@@ -528,6 +588,13 @@ pub(crate) fn dispatch(
                 res.verified = Some(verified);
                 res.changed_pixels = Some(changed_px);
             }
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
             serialize_to_json(&res)
         }
         HostFunction::WinType => {
@@ -536,6 +603,7 @@ pub(crate) fn dispatch(
             let mode = ext.default_str("mode")?;
             let force_ime_off = ext.default_bool("force_ime_off")?;
             let expected_title = ext.opt_str("expected_title")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
             ext.finish()?;
             if no_foreground && input::parse_input_mode(&mode)? == InputMode::Foreground {
                 return Err(AppError::guardrail(
@@ -561,6 +629,13 @@ pub(crate) fn dispatch(
                 telemetry.takeover_ms = telemetry.takeover_ms.saturating_add(res.takeover_ms);
             }
             record_completed_action(exec_state, &res);
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
             serialize_to_json(&res)
         }
         _ => unreachable!("non-input/uia function routed to input_uia::dispatch"),

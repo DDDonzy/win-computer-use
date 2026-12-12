@@ -7,7 +7,7 @@ Works with **any MCP-compatible AI Agent** — Claude Code, OpenAI Codex CLI, Cu
 
 - **Code-Mode MCP (Strictly 2 Tools)**:
   - `computer_capabilities` (read-only): DPI awareness, monitors, `WinSta0\Default`, foreground IME, WinRT OCR languages, tiers, limits, and session state.
-  - `computer_exec`: persistent in-process RustPython sandbox exposing **24 host functions** (`img_id`, `view_id`, and variables persist across calls; `import time; time.sleep(s)` is cancellable).
+  - `computer_exec`: persistent in-process RustPython sandbox exposing **25 host functions** (`img_id`, `view_id`, and variables persist across calls; `import time; time.sleep(s)` is cancellable).
 - **Non-Intrusive Background-First 3-Tier Input**:
   - **Tier 1 (COM UIA)**: `ui_tree`, `ui_invoke`, `ui_set_value` — focus-free and IME-immune.
   - **Tier 2 (Win32 Background — Default)**: `win_click`, `win_drag`, `win_scroll`, `win_type`, and single-key `win_press` work behind covering windows without stealing foreground focus; optional `verify_region` verifies effect and auto-falls back to Tier 3 only when needed.
@@ -98,12 +98,12 @@ Any client supporting `.agents/skills/` can optionally copy [`plugin/skills/comp
 
 ---
 
-## Sandbox Host Functions (24 Total)
+## Sandbox Host Functions (25 Total)
 
 | Group | Functions |
 |---|---|
 | **Window & Launch** | `win_list`, `win_info`, `win_children`, `win_focus`, `wait_for_window`, `app_launch` |
-| **Capture & Vision** | `win_capture`, `img_save`, `img_for_ai`, `img_pixel`, `img_diff`, `img_find_color`, `img_ocr`, `wait_for_change` |
+| **Capture & Vision** | `snap`, `win_capture`, `img_save`, `img_for_ai`, `img_pixel`, `img_diff`, `img_find_color`, `img_ocr`, `wait_for_change` |
 | **UIA (Tier 1)** | `ui_tree`, `ui_invoke`, `ui_set_value` |
 | **Input (Tier 2 / 3)** | `win_click`, `win_drag`, `win_scroll`, `win_press`, `win_type` |
 | **System** | `sys_paths`, `help` |

@@ -637,7 +637,7 @@ impl CapabilitiesReader for MockCapReader {
         Ok(CapabilitiesReport {
             server: ServerInfo {
                 name: "win-computer-use".to_string(),
-                version: "0.6.3".to_string(),
+                version: "0.7.0".to_string(),
                 sandbox: "rustpython-0.6.0".to_string(),
                 max_turn_ms: 2_000,
                 esc_monitor: "disabled".to_string(),
@@ -994,7 +994,7 @@ h = help()
     );
     assert_eq!(
         out_ro.result,
-        Some(json!({ "wins_list": true, "help_count": 24 }))
+        Some(json!({ "wins_list": true, "help_count": 25 }))
     );
 
     // Side-effecting actions fail with read_only_mode

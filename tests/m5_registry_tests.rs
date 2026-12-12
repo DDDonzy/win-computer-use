@@ -108,8 +108,8 @@ assert res["clusters"] == []
 fn r8_host_functions_registry_integrity_and_roundtrip() {
     assert_eq!(
         HOST_FUNCTIONS.len(),
-        24,
-        "Expected 24 host functions in v0.5.0"
+        25,
+        "Expected 25 host functions in v0.7.0"
     );
 
     let mut seen_names = HashSet::new();
@@ -158,12 +158,27 @@ fn r8_host_functions_registry_integrity_and_roundtrip() {
         }
     }
 
-    // Verify key v0.3/v0.4 parameters are registered in single source of truth
-    for name in ["img_save", "img_for_ai"] {
+    // Verify key parameters are registered in single source of truth
+    for name in ["snap", "img_save", "img_for_ai"] {
         let spec = find_spec_by_name(name).unwrap();
         assert!(
             spec.params.iter().any(|p| p.name == "overwrite"),
             "{name} must declare 'overwrite' param in HOST_FUNCTIONS"
+        );
+    }
+    for name in [
+        "ui_invoke",
+        "ui_set_value",
+        "win_click",
+        "win_drag",
+        "win_scroll",
+        "win_press",
+        "win_type",
+    ] {
+        let spec = find_spec_by_name(name).unwrap();
+        assert!(
+            spec.params.iter().any(|p| p.name == "wait_ms"),
+            "{name} must declare 'wait_ms' param in HOST_FUNCTIONS"
         );
     }
     assert!(
@@ -355,7 +370,7 @@ fn r8_arg_extractor_follows_reordered_spec_and_defaults_and_renders_signature_on
 fn r8_help_builtin_overview_single_fn_and_error_signatures() {
     let mut session = SandboxSession::new().unwrap();
 
-    // 1. help() overview lists all 24 functions, max_turn_ms, and max_inline_images,
+    // 1. help() overview lists all 25 functions, max_turn_ms, and max_inline_images,
     //    and stays compact (< 6.5 KB) so MCP clients never truncate it mid-output.
     let out_all = exec_ok(&mut session, "help()");
     let help_val = out_all.result.unwrap();
@@ -364,7 +379,7 @@ fn r8_help_builtin_overview_single_fn_and_error_signatures() {
         help_serialized_len < 6_500,
         "help() overview JSON must stay compact (< 6500 bytes) to avoid client truncation, got {help_serialized_len} bytes"
     );
-    assert_eq!(help_val["count"], json!(24));
+    assert_eq!(help_val["count"], json!(25));
     assert_eq!(help_val["max_turn_ms"], json!(DEFAULT_MAX_TURN_MS));
     assert_eq!(help_val["max_inline_images"], json!(MAX_INLINE_IMAGES));
     for spec in HOST_FUNCTIONS {
@@ -491,6 +506,15 @@ col = img_find_color(cap, [10, 20, 30], tolerance=0)
             .as_deref()
             .is_some_and(|h| h.contains("sys_paths()")),
         "Expected sys_paths() hint on blocked import os, got: {os_err:?}"
+    );
+
+    // 10. snap() accepts window dict / hwnd and reaches window validation cleanly
+    let out_snap = exec_raw(&mut session, r#"snap({"hwnd": 0x9999}, max_dim=640)"#);
+    assert!(!out_snap.ok);
+    let snap_err = &out_snap.error.as_ref().unwrap().message;
+    assert!(
+        !snap_err.contains("unexpected keyword") && !snap_err.contains("must be an int"),
+        "Expected snap() to parse args and reach window capture validation, got: {snap_err}"
     );
 }
 

@@ -11,6 +11,7 @@ pub enum HostFunction {
     // Launcher
     AppLaunch,
     // Capture & Preview
+    Snap,
     WinCapture,
     ImgSave,
     ImgForAi,
@@ -407,6 +408,44 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
     },
     // Capture & Preview
     HostFnSpec {
+        func: HostFunction::Snap,
+        name: "snap",
+        group: "capture",
+        summary: "Capture a window at 1:1 resolution and export a cropped/scaled preview PNG in one call (returns preview dict with both view_id and img_id).",
+        params: &[
+            req(
+                "hwnd",
+                ParamType::Hwnd,
+                "Target window HWND (or window dict).",
+            ),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional ROI [x, y, w, h] within captured window.",
+            ),
+            opt(
+                "max_dim",
+                ParamType::U32,
+                DefaultValue::U32(960),
+                "Maximum width or height of exported preview.",
+            ),
+            opt(
+                "path",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional explicit output path (defaults to session temp file; unrestricted unless --export-dir is configured).",
+            ),
+            opt(
+                "overwrite",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "Allow overwriting an existing file.",
+            ),
+        ],
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined, inline_omitted_reason?, method, trusted_for_background}",
+    },
+    HostFnSpec {
         func: HostFunction::WinCapture,
         name: "win_capture",
         group: "capture",
@@ -753,6 +792,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Expected target window title substring guardrail.",
             ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms (cancellable).",
+            ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?}",
     },
@@ -793,6 +838,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::Str,
                 DefaultValue::None,
                 "Expected target window title substring guardrail.",
+            ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms (cancellable).",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?}",
@@ -837,7 +888,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "view",
                 ParamType::Str,
                 DefaultValue::None,
-                "Preview dict or view_id from img_for_ai for inverse mapping.",
+                "Preview dict or view_id from snap/img_for_ai for inverse mapping.",
             ),
             opt(
                 "expected_title",
@@ -850,6 +901,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::Rect,
                 DefaultValue::None,
                 "Optional window-local ROI [x, y, w, h] to verify visual change and auto-fallback from background to foreground when mode='auto'.",
+            ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms (cancellable).",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?, verified?, changed_pixels?}",
@@ -893,7 +950,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "view",
                 ParamType::Str,
                 DefaultValue::None,
-                "Preview dict or view_id from img_for_ai for inverse mapping.",
+                "Preview dict or view_id from snap/img_for_ai for inverse mapping.",
             ),
             opt(
                 "expected_title",
@@ -906,6 +963,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::Rect,
                 DefaultValue::None,
                 "Optional window-local ROI [x, y, w, h] to verify visual change and auto-fallback from background to foreground when mode='auto'.",
+            ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms (cancellable).",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?, verified?, changed_pixels?}",
@@ -941,13 +1004,19 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "view",
                 ParamType::Str,
                 DefaultValue::None,
-                "Preview dict or view_id from img_for_ai for inverse mapping.",
+                "Preview dict or view_id from snap/img_for_ai for inverse mapping.",
             ),
             opt(
                 "expected_title",
                 ParamType::Str,
                 DefaultValue::None,
                 "Optional target window title substring guardrail.",
+            ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms (cancellable).",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?}",
@@ -984,6 +1053,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Optional window-local ROI [x, y, w, h] to verify visual change and auto-fallback from background to foreground when mode='auto'.",
             ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms (cancellable).",
+            ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?, verified?, changed_pixels?}",
     },
@@ -1012,6 +1087,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::Str,
                 DefaultValue::None,
                 "Optional target window title substring guardrail.",
+            ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms (cancellable).",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?}",
@@ -1057,8 +1138,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn host_function_registry_covers_all_24_specs_and_invariants() {
-        assert_eq!(HOST_FUNCTIONS.len(), 24);
+    fn host_function_registry_covers_all_25_specs_and_invariants() {
+        assert_eq!(HOST_FUNCTIONS.len(), 25);
 
         let mut seen_names = HashSet::new();
         for spec in HOST_FUNCTIONS {
