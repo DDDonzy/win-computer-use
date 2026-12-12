@@ -1,0 +1,13 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+*.old
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/mcp.json
+.idea/

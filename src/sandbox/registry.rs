@@ -1,0 +1,1112 @@
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostFunction {
+    // Window
+    WinList,
+    WinInfo,
+    WinChildren,
+    WinFocus,
+    WaitForWindow,
+    // Launcher
+    AppLaunch,
+    // Capture & Preview
+    WinCapture,
+    ImgSave,
+    ImgForAi,
+    // Pure-Rust Vision & OCR
+    ImgPixel,
+    ImgDiff,
+    ImgFindColor,
+    ImgOcr,
+    WaitForChange,
+    // Tier 1 UIA
+    UiTree,
+    UiInvoke,
+    UiSetValue,
+    // Tier 2/3 Input
+    WinClick,
+    WinDrag,
+    WinScroll,
+    WinPress,
+    WinType,
+    // System & Discoverability
+    SysPaths,
+    Help,
+}
+
+impl HostFunction {
+    pub fn from_name(name: &str) -> Option<Self> {
+        HOST_FUNCTIONS
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.func)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        find_spec(self).name
+    }
+
+    pub fn is_side_effecting(self) -> bool {
+        matches!(
+            self,
+            Self::AppLaunch
+                | Self::WinFocus
+                | Self::UiInvoke
+                | Self::UiSetValue
+                | Self::WinClick
+                | Self::WinDrag
+                | Self::WinScroll
+                | Self::WinPress
+                | Self::WinType
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamType {
+    Hwnd,
+    Str,
+    Bool,
+    I32,
+    U32,
+    U64,
+    U8,
+    Usize,
+    F64,
+    Rect,
+    Rgb,
+    StrList,
+}
+
+impl ParamType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hwnd => "hwnd",
+            Self::Str => "str",
+            Self::Bool => "bool",
+            Self::I32 => "i32",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::U8 => "u8",
+            Self::Usize => "usize",
+            Self::F64 => "f64",
+            Self::Rect => "rect",
+            Self::Rgb => "rgb",
+            Self::StrList => "list[str]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DefaultValue {
+    None,
+    Bool(bool),
+    I32(i32),
+    U32(u32),
+    U64(u64),
+    U8(u8),
+    Usize(usize),
+    F64(f64),
+    Str(&'static str),
+}
+
+impl DefaultValue {
+    pub fn render_py(self) -> String {
+        match self {
+            Self::None => "None".to_string(),
+            Self::Bool(true) => "True".to_string(),
+            Self::Bool(false) => "False".to_string(),
+            Self::I32(v) => v.to_string(),
+            Self::U32(v) => v.to_string(),
+            Self::U64(v) => v.to_string(),
+            Self::U8(v) => v.to_string(),
+            Self::Usize(v) => v.to_string(),
+            Self::F64(v) => {
+                if v.fract() == 0.0 {
+                    format!("{v:.1}")
+                } else {
+                    v.to_string()
+                }
+            }
+            Self::Str(s) => format!("\"{s}\""),
+        }
+    }
+
+    pub fn as_json(self) -> Value {
+        match self {
+            Self::None => Value::Null,
+            Self::Bool(b) => Value::Bool(b),
+            Self::I32(v) => json!(v),
+            Self::U32(v) => json!(v),
+            Self::U64(v) => json!(v),
+            Self::U8(v) => json!(v),
+            Self::Usize(v) => json!(v),
+            Self::F64(v) => json!(v),
+            Self::Str(s) => Value::String(s.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParamSpec {
+    pub name: &'static str,
+    pub ty: ParamType,
+    pub required: bool,
+    pub default: DefaultValue,
+    pub description: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostFnSpec {
+    pub func: HostFunction,
+    pub name: &'static str,
+    pub group: &'static str,
+    pub summary: &'static str,
+    pub params: &'static [ParamSpec],
+    pub returns: &'static str,
+}
+
+impl HostFnSpec {
+    pub fn param(&self, name: &str) -> Option<&'static ParamSpec> {
+        self.params.iter().find(|p| p.name == name)
+    }
+
+    pub fn param_index(&self, name: &str) -> Option<(usize, &'static ParamSpec)> {
+        self.params.iter().enumerate().find(|(_, p)| p.name == name)
+    }
+
+    pub fn render_signature(&self) -> String {
+        let mut args = Vec::with_capacity(self.params.len());
+        for p in self.params {
+            if p.required {
+                args.push(p.name.to_string());
+            } else {
+                args.push(format!("{}={}", p.name, p.default.render_py()));
+            }
+        }
+        format!("{}({})", self.name, args.join(", "))
+    }
+}
+
+const fn req(name: &'static str, ty: ParamType, description: &'static str) -> ParamSpec {
+    ParamSpec {
+        name,
+        ty,
+        required: true,
+        default: DefaultValue::None,
+        description,
+    }
+}
+
+const fn opt(
+    name: &'static str,
+    ty: ParamType,
+    default: DefaultValue,
+    description: &'static str,
+) -> ParamSpec {
+    ParamSpec {
+        name,
+        ty,
+        required: false,
+        default,
+        description,
+    }
+}
+
+pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
+    // Window
+    HostFnSpec {
+        func: HostFunction::WinList,
+        name: "win_list",
+        group: "window",
+        summary: "List top-level windows on WinSta0\\Default matching optional filters.",
+        params: &[
+            opt(
+                "title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Case-insensitive title substring filter.",
+            ),
+            opt(
+                "class_name",
+                ParamType::Str,
+                DefaultValue::None,
+                "Case-insensitive window class substring filter.",
+            ),
+            opt(
+                "process",
+                ParamType::Str,
+                DefaultValue::None,
+                "Case-insensitive process name substring filter.",
+            ),
+            opt(
+                "visible_only",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Exclude hidden/cloaked/empty windows.",
+            ),
+            opt(
+                "pid",
+                ParamType::U32,
+                DefaultValue::None,
+                "Optional exact process ID filter.",
+            ),
+        ],
+        returns: "list[{hwnd, hwnd_hex, pid, title, class_name, process_name, rect:{x,y,w,h}, client_rect:{x,y,w,h}, dpi, visible, minimized, foreground, ...}]",
+    },
+    HostFnSpec {
+        func: HostFunction::WinInfo,
+        name: "win_info",
+        group: "window",
+        summary: "Inspect geometry, DPI, PID/TID, title, visibility, modal blocker, and visual occlusion state of a window HWND (occluded does not block Tier 1 UIA or Tier 2 background actions).",
+        params: &[req(
+            "hwnd",
+            ParamType::Hwnd,
+            "Target window HWND (int or '0x...' str).",
+        )],
+        returns: "{hwnd, hwnd_hex, pid, tid, title, class_name, process_name, rect:{x,y,w,h}, client_rect:{x,y,w,h}, extended_bounds:{x,y,w,h}, dpi, visible, minimized, maximized, cloaked, foreground, occluded?, blocker_hwnd?, blocker_title?}",
+    },
+    HostFnSpec {
+        func: HostFunction::WinChildren,
+        name: "win_children",
+        group: "window",
+        summary: "Enumerate child HWNDs under a parent window up to max_depth (filtering hidden and tiny splitter bars by default).",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Parent window HWND."),
+            opt(
+                "max_depth",
+                ParamType::U32,
+                DefaultValue::U32(4),
+                "Maximum child traversal depth.",
+            ),
+            opt(
+                "visible_only",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Exclude hidden/cloaked child windows.",
+            ),
+            opt(
+                "min_size",
+                ParamType::U32,
+                DefaultValue::U32(10),
+                "Minimum width and height in pixels (0 to include all).",
+            ),
+        ],
+        returns: "list[{hwnd, hwnd_hex, pid, title, class_name, rect:{x,y,w,h}, visible}]",
+    },
+    HostFnSpec {
+        func: HostFunction::WinFocus,
+        name: "win_focus",
+        group: "window",
+        summary: "Restore if minimized and bring target window to foreground focus (use only when background mode has no effect or restoring a minimized window).",
+        params: &[req("hwnd", ParamType::Hwnd, "Target window HWND.")],
+        returns: "bool",
+    },
+    HostFnSpec {
+        func: HostFunction::WaitForWindow,
+        name: "wait_for_window",
+        group: "window",
+        summary: "Wait for a matching visible window to appear (or disappear when gone=True) in cancellable poll slices.",
+        params: &[
+            opt(
+                "title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Case-insensitive title substring filter.",
+            ),
+            opt(
+                "class_name",
+                ParamType::Str,
+                DefaultValue::None,
+                "Case-insensitive window class substring filter.",
+            ),
+            opt(
+                "process",
+                ParamType::Str,
+                DefaultValue::None,
+                "Case-insensitive process name substring filter.",
+            ),
+            opt(
+                "pid",
+                ParamType::U32,
+                DefaultValue::None,
+                "Optional exact process ID filter.",
+            ),
+            opt(
+                "exclude_hwnd",
+                ParamType::Hwnd,
+                DefaultValue::None,
+                "Optional window HWND to ignore (e.g. main window when waiting for a child dialog).",
+            ),
+            opt(
+                "gone",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "If True, wait until no matching visible window exists and return bool.",
+            ),
+            opt(
+                "timeout_ms",
+                ParamType::U64,
+                DefaultValue::U64(5_000),
+                "Maximum wait duration in milliseconds.",
+            ),
+            opt(
+                "poll_ms",
+                ParamType::U64,
+                DefaultValue::U64(50),
+                "Polling interval in milliseconds (clamped 20..=500).",
+            ),
+        ],
+        returns: "{hwnd, hwnd_hex, pid, title, class_name, process_name, rect:{x,y,w,h}, ...} | None (or bool when gone=True)",
+    },
+    // Launcher
+    HostFnSpec {
+        func: HostFunction::AppLaunch,
+        name: "app_launch",
+        group: "launcher",
+        summary: "Launch a visible GUI executable, script, or URL onto WinSta0\\Default.",
+        params: &[
+            req(
+                "target",
+                ParamType::Str,
+                "Executable path, command, script, or URL.",
+            ),
+            opt(
+                "args",
+                ParamType::StrList,
+                DefaultValue::None,
+                "Optional command-line arguments.",
+            ),
+            opt(
+                "cwd",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional working directory.",
+            ),
+            opt(
+                "wait_window",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Wait for a visible top-level window to appear.",
+            ),
+            opt(
+                "title_hint",
+                ParamType::Str,
+                DefaultValue::None,
+                "Preferred window title substring when matching.",
+            ),
+            opt(
+                "timeout_ms",
+                ParamType::U64,
+                DefaultValue::U64(10_000),
+                "Maximum wait duration in milliseconds.",
+            ),
+        ],
+        returns: "{ok, pid, hwnd?, hwnd_hex?, title, rect?:{x,y,w,h}, desktop}",
+    },
+    // Capture & Preview
+    HostFnSpec {
+        func: HostFunction::WinCapture,
+        name: "win_capture",
+        group: "capture",
+        summary: "Capture a 1:1 physical-pixel snapshot of a window into the in-memory image store.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional capture-relative crop [x, y, w, h].",
+            ),
+            opt(
+                "client_only",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "Restrict capture to window client area.",
+            ),
+            opt(
+                "method",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Capture method: 'auto', 'print_window', 'window_bitblt', 'bitblt', or 'screen_bitblt'.",
+            ),
+        ],
+        returns: "{img_id, width, height, hwnd, hwnd_hex, rect:{x,y,w,h}, client_offset:[x,y], dpi, method, trusted_for_background}",
+    },
+    HostFnSpec {
+        func: HostFunction::ImgSave,
+        name: "img_save",
+        group: "capture",
+        summary: "Save an in-memory image handle (or optional cropped region) losslessly as PNG to a path.",
+        params: &[
+            req("img_id", ParamType::Str, "Source image handle ID."),
+            opt(
+                "path",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional explicit output path (defaults to session temp file; unrestricted unless --export-dir is configured).",
+            ),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional crop ROI [x, y, w, h] within source image before saving.",
+            ),
+            opt(
+                "overwrite",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "Allow overwriting an existing file.",
+            ),
+        ],
+        returns: "{path, width, height, bytes}",
+    },
+    HostFnSpec {
+        func: HostFunction::ImgForAi,
+        name: "img_for_ai",
+        group: "capture",
+        summary: "Export a cropped/downscaled preview PNG and register a view_id for automatic coordinate inverse mapping.",
+        params: &[
+            req("img_id", ParamType::Str, "Source image handle ID."),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional ROI [x, y, w, h] within source image.",
+            ),
+            opt(
+                "max_dim",
+                ParamType::U32,
+                DefaultValue::U32(960),
+                "Maximum width or height of exported preview.",
+            ),
+            opt(
+                "path",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional explicit output path (defaults to session temp file; unrestricted unless --export-dir is configured).",
+            ),
+            opt(
+                "summary",
+                ParamType::Str,
+                DefaultValue::None,
+                "Short label attached to preview metadata.",
+            ),
+            opt(
+                "overwrite",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "Allow overwriting an existing file.",
+            ),
+        ],
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined, inline_omitted_reason?, method, trusted_for_background}",
+    },
+    // Pure-Rust Vision & OCR
+    HostFnSpec {
+        func: HostFunction::ImgPixel,
+        name: "img_pixel",
+        group: "vision",
+        summary: "Read [r, g, b, a] pixel value at (x, y) in an in-memory image handle.",
+        params: &[
+            req("img_id", ParamType::Str, "Image handle ID."),
+            req("x", ParamType::U32, "Pixel X coordinate."),
+            req("y", ParamType::U32, "Pixel Y coordinate."),
+        ],
+        returns: "[int, int, int, int]",
+    },
+    HostFnSpec {
+        func: HostFunction::ImgDiff,
+        name: "img_diff",
+        group: "vision",
+        summary: "Compare two equal-sized images and compute changed pixel ratio, mean delta, and bounding box.",
+        params: &[
+            req("img_a", ParamType::Str, "Baseline image handle ID."),
+            req("img_b", ParamType::Str, "Comparison image handle ID."),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional comparison ROI [x, y, w, h].",
+            ),
+            opt(
+                "threshold",
+                ParamType::U8,
+                DefaultValue::U8(12),
+                "Per-channel difference threshold (0..255).",
+            ),
+        ],
+        returns: "{changed_ratio, changed_pixels, total_pixels, mean_delta, bbox:[x,y,w,h] | None}",
+    },
+    HostFnSpec {
+        func: HostFunction::ImgFindColor,
+        name: "img_find_color",
+        group: "vision",
+        summary: "Find connected pixel clusters matching an [r, g, b] color within tolerance, optionally merging nearby fragments.",
+        params: &[
+            req("img_id", ParamType::Str, "Image handle ID."),
+            req("rgb", ParamType::Rgb, "Target [r, g, b] color."),
+            opt(
+                "tolerance",
+                ParamType::U8,
+                DefaultValue::U8(15),
+                "Per-channel color tolerance.",
+            ),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional search ROI [x, y, w, h].",
+            ),
+            opt(
+                "min_pixels",
+                ParamType::Usize,
+                DefaultValue::Usize(1),
+                "Minimum cluster pixel count.",
+            ),
+            opt(
+                "max_clusters",
+                ParamType::Usize,
+                DefaultValue::Usize(10),
+                "Maximum clusters returned (sorted largest first).",
+            ),
+            opt(
+                "merge_distance",
+                ParamType::U32,
+                DefaultValue::U32(0),
+                "Optional pixel gap threshold (>0) to merge nearby fragmented clusters into one target.",
+            ),
+        ],
+        returns: "{count, centroid:[x,y] | None, bbox:[x,y,w,h] | None, clusters:list[{count, centroid:[x,y], bbox:[x,y,w,h]}]}",
+    },
+    HostFnSpec {
+        func: HostFunction::ImgOcr,
+        name: "img_ocr",
+        group: "vision",
+        summary: "Run offline WinRT OCR on an image handle (optionally cropped to region) and return text/lines/words.",
+        params: &[
+            req("img_id", ParamType::Str, "Image handle ID."),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional OCR ROI [x, y, w, h].",
+            ),
+            opt(
+                "lang",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional BCP-47 OCR language tag (e.g. 'en-US').",
+            ),
+        ],
+        returns: "{text, lang, lines:list[{text, bbox:[x,y,w,h], words:list[{text, bbox:[x,y,w,h]}]}]}",
+    },
+    HostFnSpec {
+        func: HostFunction::WaitForChange,
+        name: "wait_for_change",
+        group: "vision",
+        summary: "Poll window captures until pixels in region differ from base_img_id (or initial capture), storing only the final image.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            opt(
+                "base_img_id",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional baseline image handle ID; captures one automatically if omitted.",
+            ),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional comparison ROI [x, y, w, h].",
+            ),
+            opt(
+                "threshold",
+                ParamType::U8,
+                DefaultValue::U8(12),
+                "Per-channel pixel difference threshold (0..255).",
+            ),
+            opt(
+                "min_pixels",
+                ParamType::U64,
+                DefaultValue::U64(20),
+                "Minimum changed pixels required to consider the view changed.",
+            ),
+            opt(
+                "timeout_ms",
+                ParamType::U64,
+                DefaultValue::U64(2_000),
+                "Maximum wait duration in milliseconds.",
+            ),
+            opt(
+                "poll_ms",
+                ParamType::U64,
+                DefaultValue::U64(60),
+                "Polling interval in milliseconds (clamped 25..=500).",
+            ),
+        ],
+        returns: "{changed, img_id, elapsed_ms, diff:{changed_ratio, changed_pixels, total_pixels, mean_delta, bbox:[x,y,w,h] | None}}",
+    },
+    // Tier 1 UIA
+    HostFnSpec {
+        func: HostFunction::UiTree,
+        name: "ui_tree",
+        group: "uia",
+        summary: "Inspect the COM UI Automation control tree for a window.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            opt(
+                "max_depth",
+                ParamType::U32,
+                DefaultValue::U32(16),
+                "Maximum UIA traversal depth.",
+            ),
+            opt(
+                "max_nodes",
+                ParamType::Usize,
+                DefaultValue::Usize(300),
+                "Maximum UIA nodes returned.",
+            ),
+            opt(
+                "filter",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional substring filter on name/automation_id/control_type.",
+            ),
+            opt(
+                "interactive_only",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "If True, keep only interactive/actionable controls and cap repetitive list items to 8 per container.",
+            ),
+            opt(
+                "control_types",
+                ParamType::StrList,
+                DefaultValue::None,
+                "Optional list of exact UIA control_type names to collect (e.g. ['Edit', 'Button']).",
+            ),
+        ],
+        returns: "list[{ref_id, name, control_type, automation_id, class_name, rect:{x,y,w,h}, enabled, patterns, value?, depth}]",
+    },
+    HostFnSpec {
+        func: HostFunction::UiInvoke,
+        name: "ui_invoke",
+        group: "uia",
+        summary: "Invoke a UIA element (Tier 1 semantic control) matching ref_id or selector attributes.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            opt(
+                "ref_id",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element ref_id from ui_tree.",
+            ),
+            opt(
+                "name",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element Name selector.",
+            ),
+            opt(
+                "automation_id",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element AutomationId selector.",
+            ),
+            opt(
+                "control_type",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element ControlType selector.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Expected target window title substring guardrail.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?}",
+    },
+    HostFnSpec {
+        func: HostFunction::UiSetValue,
+        name: "ui_set_value",
+        group: "uia",
+        summary: "Set text value on a UIA text/value control (Tier 1 semantic control).",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req("text", ParamType::Str, "Text value to assign."),
+            opt(
+                "ref_id",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element ref_id from ui_tree.",
+            ),
+            opt(
+                "name",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element Name selector.",
+            ),
+            opt(
+                "automation_id",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element AutomationId selector.",
+            ),
+            opt(
+                "control_type",
+                ParamType::Str,
+                DefaultValue::None,
+                "Element ControlType selector.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Expected target window title substring guardrail.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?}",
+    },
+    // Tier 2/3 Input
+    HostFnSpec {
+        func: HostFunction::WinClick,
+        name: "win_click",
+        group: "input",
+        summary: "Click at window-local physical (or preview view) coordinates via Tier 2 background or Tier 3 foreground.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req(
+                "x",
+                ParamType::F64,
+                "Window-local X (or preview X when view is supplied).",
+            ),
+            req(
+                "y",
+                ParamType::F64,
+                "Window-local Y (or preview Y when view is supplied).",
+            ),
+            opt(
+                "button",
+                ParamType::Str,
+                DefaultValue::Str("left"),
+                "Mouse button: 'left', 'right', or 'middle'.",
+            ),
+            opt(
+                "clicks",
+                ParamType::U32,
+                DefaultValue::U32(1),
+                "Number of clicks.",
+            ),
+            opt(
+                "mode",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Input tier: 'auto' (default, background-first without stealing focus), 'background', or 'foreground' (fallback when target ignores background messages).",
+            ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Preview view_id from img_for_ai for inverse mapping.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional target window title substring guardrail.",
+            ),
+            opt(
+                "verify_region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional window-local ROI [x, y, w, h] to verify visual change and auto-fallback from background to foreground when mode='auto'.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?, verified?, changed_pixels?}",
+    },
+    HostFnSpec {
+        func: HostFunction::WinDrag,
+        name: "win_drag",
+        group: "input",
+        summary: "Drag from (x1, y1) to (x2, y2) with interpolated mouse move steps and automatic input release.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req("x1", ParamType::F64, "Start X (window-local or preview X)."),
+            req("y1", ParamType::F64, "Start Y (window-local or preview Y)."),
+            req("x2", ParamType::F64, "End X (window-local or preview X)."),
+            req("y2", ParamType::F64, "End Y (window-local or preview Y)."),
+            opt(
+                "button",
+                ParamType::Str,
+                DefaultValue::Str("left"),
+                "Mouse button: 'left', 'right', or 'middle'.",
+            ),
+            opt(
+                "steps",
+                ParamType::U32,
+                DefaultValue::U32(20),
+                "Number of interpolated drag steps.",
+            ),
+            opt(
+                "step_delay_ms",
+                ParamType::U64,
+                DefaultValue::U64(8),
+                "Delay per drag step in milliseconds.",
+            ),
+            opt(
+                "mode",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Input tier: 'auto' (default, background-first without stealing focus), 'background', or 'foreground' (fallback when target ignores background messages).",
+            ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Preview view_id from img_for_ai for inverse mapping.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional target window title substring guardrail.",
+            ),
+            opt(
+                "verify_region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional window-local ROI [x, y, w, h] to verify visual change and auto-fallback from background to foreground when mode='auto'.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?, verified?, changed_pixels?}",
+    },
+    HostFnSpec {
+        func: HostFunction::WinScroll,
+        name: "win_scroll",
+        group: "input",
+        summary: "Send vertical and/or horizontal mouse wheel events at (x, y).",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req("x", ParamType::F64, "Target X (window-local or preview X)."),
+            req("y", ParamType::F64, "Target Y (window-local or preview Y)."),
+            opt(
+                "delta_y",
+                ParamType::I32,
+                DefaultValue::I32(-120),
+                "Vertical wheel delta (multiples of 120; negative scrolls down).",
+            ),
+            opt(
+                "delta_x",
+                ParamType::I32,
+                DefaultValue::I32(0),
+                "Horizontal wheel delta.",
+            ),
+            opt(
+                "mode",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Input tier: 'auto' (default, background-first without stealing focus), 'background', or 'foreground' (fallback when target ignores background messages).",
+            ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Preview view_id from img_for_ai for inverse mapping.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional target window title substring guardrail.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?}",
+    },
+    HostFnSpec {
+        func: HostFunction::WinPress,
+        name: "win_press",
+        group: "input",
+        summary: "Press a single key or modifier chord (e.g. 'ctrl+s', 'enter', 'f5').",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req("keys", ParamType::Str, "Key name or '+'-joined chord."),
+            opt(
+                "mode",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Input tier: 'auto' (default, background for plain keys, foreground for modifier chords), 'background', or 'foreground'.",
+            ),
+            opt(
+                "force_ime_off",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Disable IME open state during foreground takeover.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional target window title substring guardrail.",
+            ),
+            opt(
+                "verify_region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional window-local ROI [x, y, w, h] to verify visual change and auto-fallback from background to foreground when mode='auto'.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?, verified?, changed_pixels?}",
+    },
+    HostFnSpec {
+        func: HostFunction::WinType,
+        name: "win_type",
+        group: "input",
+        summary: "Type a Unicode text string into target window via Tier 2 WM_CHAR or Tier 3 SendInput.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req("text", ParamType::Str, "Text string to type."),
+            opt(
+                "mode",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Input tier: 'auto' (default, background-first without stealing focus), 'background', or 'foreground' (fallback when target ignores background messages).",
+            ),
+            opt(
+                "force_ime_off",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Disable IME open state during foreground takeover.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional target window title substring guardrail.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?}",
+    },
+    // System & Discoverability
+    HostFnSpec {
+        func: HostFunction::SysPaths,
+        name: "sys_paths",
+        group: "system",
+        summary: "Return common local user directory paths (desktop, documents, downloads, home, temp).",
+        params: &[],
+        returns: "{desktop, documents, downloads, home, temp}",
+    },
+    HostFnSpec {
+        func: HostFunction::Help,
+        name: "help",
+        group: "system",
+        summary: "Inspect available computer_exec sandbox functions, signatures, defaults, and runtime limits.",
+        params: &[opt(
+            "name",
+            ParamType::Str,
+            DefaultValue::None,
+            "Optional host function name to inspect in detail.",
+        )],
+        returns: "{count, max_turn_ms, max_inline_images, groups, functions} | {name, group, signature, summary, returns, params}",
+    },
+];
+
+pub fn find_spec(func: HostFunction) -> &'static HostFnSpec {
+    HOST_FUNCTIONS
+        .iter()
+        .find(|s| s.func == func)
+        .expect("Every HostFunction variant must exist in HOST_FUNCTIONS")
+}
+
+pub fn find_spec_by_name(name: &str) -> Option<&'static HostFnSpec> {
+    HOST_FUNCTIONS.iter().find(|s| s.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn host_function_registry_covers_all_24_specs_and_invariants() {
+        assert_eq!(HOST_FUNCTIONS.len(), 24);
+
+        let mut seen_names = HashSet::new();
+        for spec in HOST_FUNCTIONS {
+            assert!(
+                seen_names.insert(spec.name),
+                "Duplicate spec name: {}",
+                spec.name
+            );
+            assert_eq!(HostFunction::from_name(spec.name), Some(spec.func));
+            assert_eq!(spec.func.as_str(), spec.name);
+            assert!(!spec.summary.is_empty());
+            assert!(!spec.returns.is_empty());
+
+            let mut seen_params = HashSet::new();
+            let mut saw_optional = false;
+            for p in spec.params {
+                assert!(
+                    seen_params.insert(p.name),
+                    "Duplicate param '{}' in {}",
+                    p.name,
+                    spec.name
+                );
+                assert!(!p.description.is_empty());
+                if p.required {
+                    assert!(
+                        !saw_optional,
+                        "Required param '{}' after optional param in {}",
+                        p.name, spec.name
+                    );
+                    assert_eq!(p.default, DefaultValue::None);
+                } else {
+                    saw_optional = true;
+                    match (p.ty, p.default) {
+                        (_, DefaultValue::None)
+                        | (ParamType::Bool, DefaultValue::Bool(_))
+                        | (ParamType::I32, DefaultValue::I32(_))
+                        | (ParamType::U32, DefaultValue::U32(_))
+                        | (ParamType::U64, DefaultValue::U64(_))
+                        | (ParamType::U8, DefaultValue::U8(_))
+                        | (ParamType::Usize, DefaultValue::Usize(_))
+                        | (ParamType::F64, DefaultValue::F64(_))
+                        | (ParamType::Str, DefaultValue::Str(_)) => {}
+                        other => panic!(
+                            "DefaultValue mismatch for {}.{}: {:?}",
+                            spec.name, p.name, other
+                        ),
+                    }
+                }
+            }
+            let sig = spec.render_signature();
+            assert!(sig.starts_with(spec.name));
+            assert!(sig.contains('(') && sig.ends_with(')'));
+        }
+        assert!(HostFunction::from_name("nonexistent_fn").is_none());
+        assert!(find_spec_by_name("help").is_some());
+    }
+
+    #[test]
+    fn skill_md_matches_host_functions_registry() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let skill_md = std::fs::read_to_string(root.join("plugin/skills/computer-use/SKILL.md"))
+            .expect("SKILL.md should exist");
+        let agents_md = std::fs::read_to_string(root.join("plugin/rules/AGENTS.md"))
+            .expect("AGENTS.md should exist");
+
+        for spec in HOST_FUNCTIONS {
+            let expected_cell = format!("| `{}` |", spec.render_signature());
+            assert!(
+                skill_md.contains(&expected_cell),
+                "SKILL.md missing exact signature row for '{}': {expected_cell}",
+                spec.name
+            );
+        }
+        assert!(!agents_md.contains("Maya"));
+        assert!(!agents_md.contains("<300ms"));
+        assert!(!skill_md.contains("Maya"));
+        assert!(!skill_md.contains("<300ms"));
+    }
+}

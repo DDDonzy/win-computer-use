@@ -1,0 +1,23 @@
+{
+  "name": "win-computer-use",
+  "displayName": "Win Computer Use",
+  "version": "0.6.0",
+  "description": "Universal pure-Rust single-binary Windows Computer Use MCP server with embedded RustPython sandbox, PerMonitorV2 1:1 capture, local vision/OCR, COM UIA, and non-intrusive background control.",
+  "license": "MIT",
+  "homepage": "https://github.com/DDDonzy/win-computer-use",
+  "repository": "https://github.com/DDDonzy/win-computer-use",
+  "keywords": [
+    "computer-use",
+    "windows",
+    "mcp",
+    "code-mode",
+    "uia",
+    "win32",
+    "rust"
+  ],
+  "suggestedPrompts": [
+    "Check computer_capabilities and list visible desktop windows",
+    "Launch a GUI app on the visible desktop and inspect it",
+    "Capture a target window and inspect its UI tree or viewport bounds"
+  ]
+}

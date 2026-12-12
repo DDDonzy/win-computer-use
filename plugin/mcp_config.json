@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "cmd.exe",
+      "args": [
+        "/d",
+        "/c",
+        "${PLUGIN_ROOT}\\bin\\win-computer-use.exe"
+      ],
+      "tools": {
+        "computer_capabilities": {
+          "eager": true
+        },
+        "computer_exec": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
