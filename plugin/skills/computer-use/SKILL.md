@@ -5,7 +5,7 @@ description: Windows desktop GUI perception, capture, local vision/OCR, COM UIA,
 
 # Win Computer Use Guide
 
-`computer_capabilities` inspects Windows displays/DPI, OCR languages, and session status (read-only; never captures pixels). `computer_exec` runs Python code to inspect and automate Windows desktop apps (`img_id`, `view_id`, and variables persist across calls until `reset_session=true`; `import time; time.sleep(s)` is cancellable; `help()` / `help("fn")` inspect exact parameter specs).
+`computer_capabilities` inspects Windows displays/DPI, OCR languages, and session status (read-only; never captures pixels). `computer_exec` runs short Python orchestration scripts using ONLY the 25 built-in functions below and plain Python syntax—no imports needed (do not import `os`, `pathlib`, or file/network modules; `img_id`, `view_id`, and variables persist across calls until `reset_session=true`; `help()` / `help("fn")` inspect exact parameter specs).
 
 ## Core Workflow
 
@@ -18,10 +18,10 @@ description: Windows desktop GUI perception, capture, local vision/OCR, COM UIA,
 3. **Preview coordinate mapping & exports**:
    - `snap(hwnd, ...)` captures at 1:1 and exports a preview in one step; its returned dict `p` works directly as `view=p` (auto-maps scale/crop) AND as `img_id=p` (for `img_save`, `img_ocr`, `img_diff`, `img_find_color`). Window dicts from `win_list`/`win_info` also work directly as `hwnd`. Up to 4 previews/turn inline; extra stay on disk.
    - `path=None` uses session temp; explicit `path=` writes to any local path by default (restricted only if `--export-dir` is set), blocking `..`, symlinks, and overwrite unless `overwrite=True`. Use `sys_paths()` for `desktop`/`documents`/`downloads`/`home`/`temp`.
-4. **3-Tier Input (Background First)**:
+4. **3-Tier Input (Background Only by Default)**:
    - **Tier 1 (UIA)**: `ui_invoke`, `ui_set_value` — focus-free, IME-immune, works behind other windows.
-   - **Tier 2 (Win32 Background — Default)**: Try `mode="auto"` first on `win_click`, `win_drag`, `win_scroll`, `win_type`, and single-key `win_press` even when `win_info` reports `occluded=True` (`PrintWindow` and background messages work behind covering windows). Pass `verify_region=[x,y,w,h]` on `win_click`/`win_drag`/`win_press` to verify change and auto-fallback to Tier 3 foreground if background had no effect.
-   - **Tier 3 (Foreground — Fallback Only)**: Switch to `mode="foreground"` or `win_focus` only after confirming background input had no effect, or when an app is minimized, requires foreground focus, or a preview came from `"screen_bitblt"`. `win_press` auto-escalates modifier chords (e.g. `"ctrl+s"`) with staged key pacing and restores focus afterward.
+   - **Tier 2 (Win32 Background — Default)**: Always start with default `mode="auto"` on `win_click`, `win_drag`, `win_scroll`, `win_type`, and single-key `win_press`—background messages work behind covering windows and never move the user's cursor. Pass `verify_region=[x,y,w,h]` on `win_click`/`win_drag`/`win_press` to verify change and auto-fallback to Tier 3 foreground if background had no effect.
+   - **Tier 3 (Foreground — Strict Fallback Only)**: Do NOT pass `mode="foreground"` or call `win_focus` upfront. Only fall back after verifying background input had no effect (via `verify_region` or `snap`), or when a window is minimized or a preview came from `"screen_bitblt"`. `win_press` automatically escalates modifier chords (e.g. `"ctrl+s"`) with staged key pacing and restores focus afterward without moving the cursor.
    - **Target by `hwnd`**: Pass `expected_title` only when asserting a specific dialog title.
 
 ## Safety Notes
@@ -47,7 +47,7 @@ Shared shapes: `Win` = `{hwnd, hwnd_hex, pid, title, class_name, process_name, r
 | `img_for_ai(img_id, region=None, max_dim=960, path=None, summary=None, overwrite=False)` | `{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined, method, trusted_for_background}` |
 | `img_pixel(img_id, x, y)` | `[r, g, b, a]` — pixel lookup. |
 | `img_diff(img_a, img_b, region=None, threshold=12)` | `Diff` — pixel delta between equal-sized images. |
-| `img_find_color(img_id, rgb, tolerance=15, region=None, min_pixels=1, max_clusters=10, merge_distance=0)` | `{count, centroid:[x,y] \| None, bbox:[x,y,w,h] \| None, clusters:list[{count, centroid:[x,y], bbox:[x,y,w,h]}]}` — `merge_distance>0` merges split pieces. |
+| `img_find_color(img_id, rgb, tolerance=15, region=None, min_pixels=1, max_clusters=10, merge_distance=0)` | `{count, centroid:[x,y] \| None, bbox:[x,y,w,h] \| None, clusters:list[{count, centroid:[x,y], bbox:[x,y,w,h]}]}` — `rgb` accepts `[r,g,b]` or `"#RRGGBB"`; `merge_distance>0` merges split pieces. |
 | `img_ocr(img_id, region=None, lang=None)` | `{text, lang, lines:list[{text, bbox:[x,y,w,h], words:list[{text, bbox:[x,y,w,h]}]}]}` — offline WinRT OCR. |
 | `wait_for_change(hwnd, base_img_id=None, region=None, threshold=12, min_pixels=20, timeout_ms=2000, poll_ms=60)` | `{changed, img_id, elapsed_ms, diff:Diff}` — poll until visual change. |
 | `ui_tree(hwnd, max_depth=16, max_nodes=300, filter=None, interactive_only=False, control_types=None)` | `list[{ref_id, name, control_type, automation_id, class_name, rect:{x,y,w,h}, enabled, patterns, value?, depth}]` |

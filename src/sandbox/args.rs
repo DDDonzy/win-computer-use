@@ -559,9 +559,33 @@ fn extract_rect(obj: &SandboxValue, name: &str) -> AppResult<Rect> {
 }
 
 fn extract_rgb(obj: &SandboxValue, name: &str) -> AppResult<[u8; 3]> {
+    if let Some(s) = obj.as_str() {
+        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        if hex.len() == 6
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            )
+        {
+            return Ok([r, g, b]);
+        }
+        if hex.len() == 3
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..1], 16),
+                u8::from_str_radix(&hex[1..2], 16),
+                u8::from_str_radix(&hex[2..3], 16),
+            )
+        {
+            return Ok([r * 17, g * 17, b * 17]);
+        }
+        return Err(AppError::invalid_arg(format!(
+            "'{name}' hex string must be '#RRGGBB' or '#RGB', got '{s}'"
+        )));
+    }
     let items = obj.items().ok_or_else(|| {
         AppError::invalid_arg(format!(
-            "'{name}' must be a list/tuple of 3 integers [r, g, b], got {}",
+            "'{name}' must be [r, g, b] or '#RRGGBB', got {}",
             obj.type_name()
         ))
     })?;

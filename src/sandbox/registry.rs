@@ -608,7 +608,11 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::Str,
                 "Image handle ID (or win_capture dict).",
             ),
-            req("rgb", ParamType::Rgb, "Target [r, g, b] color."),
+            req(
+                "rgb",
+                ParamType::Rgb,
+                "Target [r, g, b] or '#RRGGBB' color.",
+            ),
             opt(
                 "tolerance",
                 ParamType::U8,

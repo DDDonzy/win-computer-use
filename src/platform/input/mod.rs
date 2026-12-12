@@ -978,9 +978,22 @@ pub fn win_press_with_context(
         append_cleanup_to_err(err, &errs)
     };
 
+    // When TakeoverGuard switched focus from another window, wait briefly so heavy
+    // Qt/Electron/WPF event loops complete WM_ACTIVATE/WM_SETFOCUS before SendInput fires.
+    if guard.switched_foreground()
+        && let Err(err) = sleep_step(55)
+    {
+        return Err(abort_with_cleanup(
+            err,
+            &mut release_guard,
+            guard,
+            cleanup_sink,
+        ));
+    }
+
     // Staged chord pacing (modifiers down -> 12ms -> key down -> 15ms -> key up -> 8ms ->
-    // modifiers up -> 35ms settle) ensures Qt/Electron/Chromium/WPF event loops observe held
-    // modifiers before TakeoverGuard restores the prior foreground window.
+    // modifiers up -> 55ms settle) ensures Qt/Electron/Chromium/WPF event loops observe held
+    // modifiers and open triggered dialogs before TakeoverGuard restores prior focus.
     if chord.has_modifiers() {
         let mod_downs: Vec<_> = chord
             .modifiers
@@ -1071,7 +1084,7 @@ pub fn win_press_with_context(
         }
     }
 
-    let settle_ms = if chord.has_modifiers() { 35 } else { 25 };
+    let settle_ms = if chord.has_modifiers() { 55 } else { 30 };
     if let Err(err) = sleep_step(settle_ms) {
         return Err(abort_with_cleanup(
             err,
@@ -1172,6 +1185,13 @@ pub fn win_type_with_context(
     }
 
     let guard = TakeoverGuard::enter(h, force_ime_off)?;
+    if guard.switched_foreground()
+        && let Err(err) = sleep_checking_esc_and_cancel(45, deadline, cancel)
+    {
+        let errs = guard.finish();
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(append_cleanup_to_err(err, &errs));
+    }
     let mut release_guard = InputReleaseGuard::new();
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut inputs = Vec::with_capacity(units.len() * 2);

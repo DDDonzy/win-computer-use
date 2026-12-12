@@ -282,6 +282,10 @@ impl TakeoverGuard {
         self.started.elapsed().as_millis() as u64
     }
 
+    pub(crate) fn switched_foreground(&self) -> bool {
+        self.prev_fg != self.target
+    }
+
     pub(crate) fn finish(mut self) -> Vec<String> {
         self.finished = true;
         self.restore_with(

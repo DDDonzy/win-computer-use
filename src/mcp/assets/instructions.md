@@ -1,16 +1,31 @@
 Windows desktop automation via two MCP tools:
 
 - `computer_capabilities`: inspect Windows displays/DPI, OCR languages, and session status (read-only; never captures pixels).
-- `computer_exec`: run Python code to inspect and automate Windows desktop apps (variables and image handles persist across calls until `reset_session=true`; `time.sleep` is cancellable).
+- `computer_exec`: run short Python orchestration scripts using ONLY the built-in functions below and plain Python syntax—no imports needed (do not import `os`, `pathlib`, or file/network modules; variables and image handles persist across calls until `reset_session=true`).
 
 Guidance:
-- Background first: try UIA (`ui_invoke`, `ui_set_value`) or default background mode (`mode="auto"`, optionally with `verify_region`) first—background input and `PrintWindow` work even behind other windows; switch to `mode="foreground"` or `win_focus` only after confirming background input had no effect or when an app requires focus.
+- Background only by default: use UIA (`ui_invoke`, `ui_set_value`) or default `mode="auto"` (background messages—never moves the user's cursor). Do NOT pass `mode="foreground"` or call `win_focus` upfront; only fall back after verifying background input had no effect (via `verify_region` or `snap`), or if the window is minimized.
 - Keep scripts short and batch steps in one call: use `snap(hwnd)` for one-step capture+preview, `wait_ms=` on actions instead of `time.sleep`, omit comments/default args/extra prints, and click/drag directly via `view=p` preview coords when visible (reserve `img_find_color` for precision). Keep `return_image=false` unless you need to visually inspect a preview.
-- Shapes: `rect={x,y,w,h}`; `region=[x,y,w,h]`; `ui_tree` returns a flat list of node dicts. Capture/preview/window dicts work directly for `img_id`, `view`, and `hwnd`.
+- Shapes: `rect={x,y,w,h}`; `region=[x,y,w,h]`; `ui_tree` returns a flat list of node dicts; `img_find_color` returns `{count, centroid, bbox, clusters:[{count, centroid, bbox}]}`. Capture/preview/window dicts work directly for `img_id`, `view`, and `hwnd`.
 
 Functions (25):
-- Window & Launch: `win_list`, `win_info`, `win_children`, `win_focus`, `wait_for_window`, `app_launch`
-- Capture & Vision: `snap`, `win_capture`, `img_save`, `img_for_ai`, `img_pixel`, `img_diff`, `img_find_color`, `img_ocr`, `wait_for_change`
-- UIA, Input & System: `ui_tree`, `ui_invoke`, `ui_set_value`, `win_click`, `win_drag`, `win_scroll`, `win_press`, `win_type`, `sys_paths`, `help`
+- `win_list(title=None, class_name=None, process=None, visible_only=True, pid=None)`
+- `win_info(hwnd)` | `win_children(hwnd, max_depth=4, visible_only=True, min_size=10)` | `win_focus(hwnd)`
+- `wait_for_window(title=None, class_name=None, process=None, pid=None, exclude_hwnd=None, gone=False, timeout_ms=5000)`
+- `app_launch(target, args=None, cwd=None, wait_window=True, title_hint=None, timeout_ms=10000)`
+- `snap(hwnd, region=None, max_dim=960, path=None, overwrite=False)`
+- `win_capture(hwnd, region=None, client_only=False, method="auto")` | `img_save(img_id, path=None, region=None, overwrite=False)`
+- `img_for_ai(img_id, region=None, max_dim=960, path=None, summary=None, overwrite=False)` | `img_pixel(img_id, x, y)`
+- `img_diff(img_a, img_b, region=None, threshold=12)` | `img_ocr(img_id, region=None, lang=None)`
+- `img_find_color(img_id, rgb, tolerance=15, region=None, min_pixels=1, max_clusters=10, merge_distance=0)` (`rgb=[r,g,b]` or `"#RRGGBB"`)
+- `wait_for_change(hwnd, base_img_id=None, region=None, threshold=12, min_pixels=20, timeout_ms=2000)`
+- `ui_tree(hwnd, max_depth=16, max_nodes=300, filter=None, interactive_only=False, control_types=None)`
+- `ui_invoke(hwnd, ref_id=None, name=None, automation_id=None, control_type=None, wait_ms=0)`
+- `ui_set_value(hwnd, text, ref_id=None, name=None, automation_id=None, control_type=None, wait_ms=0)`
+- `win_click(hwnd, x, y, button="left", clicks=1, mode="auto", view=None, verify_region=None, wait_ms=0)`
+- `win_drag(hwnd, x1, y1, x2, y2, button="left", steps=20, step_delay_ms=8, mode="auto", view=None, verify_region=None, wait_ms=0)`
+- `win_scroll(hwnd, x, y, delta_y=-120, delta_x=0, mode="auto", view=None, wait_ms=0)`
+- `win_press(hwnd, keys, mode="auto", verify_region=None, wait_ms=0)` | `win_type(hwnd, text, mode="auto", wait_ms=0)`
+- `sys_paths()` | `help(name=None)`
 
-Read MCP resource `computer-use://guide` or call `help()` / `help("fn")` inside `computer_exec` for full signatures and workflows.
+Read MCP resource `computer-use://guide` or call `help("fn")` inside `computer_exec` for full details.

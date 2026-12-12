@@ -516,6 +516,22 @@ col = img_find_color(cap, [10, 20, 30], tolerance=0)
         !snap_err.contains("unexpected keyword") && !snap_err.contains("must be an int"),
         "Expected snap() to parse args and reach window capture validation, got: {snap_err}"
     );
+
+    // 11. img_find_color accepts '#RRGGBB' and '#RGB' hex strings as rgb
+    let out_hex = exec_ok(
+        &mut session,
+        &format!(
+            r##"
+c6 = img_find_color("{id}", "#0A141E", tolerance=0)
+c3 = img_find_color("{id}", "#000", tolerance=35)
+{{"c6": c6["count"], "c3": c3["count"]}}
+"##,
+            id = img.img_id
+        ),
+    );
+    let hex_val = out_hex.result.unwrap();
+    assert_eq!(hex_val["c6"], json!(256));
+    assert_eq!(hex_val["c3"], json!(256));
 }
 
 // ============================================================================
