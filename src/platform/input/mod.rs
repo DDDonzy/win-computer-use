@@ -1,10 +1,11 @@
+pub mod clipboard;
 pub mod keys;
 pub mod release_guard;
 pub mod takeover;
 
 pub use keys::{
     InputMode, MouseButton, ParsedKeyChord, is_extended_vk, parse_input_mode, parse_key_chord,
-    parse_mouse_button, parse_single_vk,
+    parse_modifier_keys, parse_mouse_button, parse_single_vk,
 };
 pub use release_guard::InputReleaseGuard;
 pub use takeover::{
@@ -16,7 +17,8 @@ use crate::error::{AppError, AppResult};
 use crate::platform::window::{OcclusionState, check_input_occlusion, hwnd_from_isize, win_guard};
 use crate::types::{ActionResult, CancelToken, Rect, format_hwnd};
 use keys::{
-    button_msgs, make_key_input, make_mouse_input, make_unicode_input, sendinput_mouse_flags,
+    button_dblclk_msg, button_msgs, is_alt_vk, make_key_input, make_mouse_input,
+    make_unicode_input, mk_modifier_flags, sendinput_mouse_flags,
 };
 use std::time::{Duration, Instant};
 use takeover::{
@@ -27,13 +29,14 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MapVirtualKeyW, VIRTUAL_KEY,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MapVirtualKeyW, VIRTUAL_KEY, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-    GUITHREADINFO, GetGUIThreadInfo, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
-    IsChild, IsWindow, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
+    GCL_STYLE, GUITHREADINFO, GetClassLongPtrW, GetGUIThreadInfo, GetSystemMetrics, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsWindow, PostMessageW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PASTE, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Normalizes a physical screen coordinate `(px, py)` into `0..=65535` across the virtual desktop
@@ -185,9 +188,22 @@ fn window_point_to_screen(hwnd: HWND, win_x: i32, win_y: i32) -> AppResult<(i32,
 
 fn post_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> AppResult<()> {
     unsafe {
-        PostMessageW(Some(hwnd), msg, wparam, lparam)
-            .map_err(|e| AppError::win32(format!("PostMessageW(0x{msg:04x}) failed: {e}")))
+        PostMessageW(Some(hwnd), msg, wparam, lparam).map_err(|e| {
+            let uipi_hint = if e.code().0 as u32 == 0x8007_0005 {
+                " (UIPI access denied: target window is elevated/admin while this process is non-elevated)"
+            } else {
+                ""
+            };
+            AppError::win32(format!(
+                "PostMessageW(0x{msg:04x}) failed: {e}{uipi_hint}"
+            ))
+        })
     }
+}
+
+fn window_supports_dblclk(hwnd: HWND) -> bool {
+    let style = unsafe { GetClassLongPtrW(hwnd, GCL_STYLE) };
+    (style & (CS_DBLCLKS.0 as usize)) != 0
 }
 
 pub fn win_click(
@@ -230,7 +246,7 @@ pub fn win_click_with_context(
     ensure_not_stopped_with_cancel(deadline, cancel)?;
     let btn = parse_mouse_button(button)?;
     let parsed_mode = parse_input_mode(mode)?;
-    let clicks = clicks.clamp(1, 3);
+    let clicks = clicks.min(3);
 
     let use_tier3 = matches!(parsed_mode, InputMode::Foreground);
     guard_before_action(hwnd, expected_title, true)?;
@@ -240,15 +256,44 @@ pub fn win_click_with_context(
 
     if !use_tier3 {
         let (child, cx, cy, _sx, _sy) = resolve_child_at_window_point(h, x, y)?;
-        let (down_msg, up_msg, mk_flag) = button_msgs(btn);
         let lp = make_lparam(cx, cy);
         let child_isize = child.0 as isize;
 
+        if clicks == 0 {
+            ensure_not_stopped_with_cancel(deadline, cancel)?;
+            post_msg(child, WM_MOUSEMOVE, WPARAM(0), lp)?;
+            return Ok(ActionResult {
+                ok: true,
+                tier: 2,
+                method: "win32_bg_hover".to_string(),
+                hwnd,
+                hwnd_hex: format_hwnd(hwnd),
+                takeover_used: false,
+                takeover_ms: 0,
+                x: Some(x),
+                y: Some(y),
+                detail: Some(format!("child={}", format_hwnd(child_isize))),
+                verified: None,
+                changed_pixels: None,
+            });
+        }
+
+        let (down_msg, up_msg, mk_flag) = button_msgs(btn);
+        let dblclk_msg = button_dblclk_msg(btn);
+        let supports_dblclk = clicks >= 2 && window_supports_dblclk(child);
+        let mut used_dblclk = false;
+
         for i in 0..clicks {
+            let press_msg = if i == 1 && supports_dblclk {
+                used_dblclk = true;
+                dblclk_msg
+            } else {
+                down_msg
+            };
             if let Err(err) = ensure_not_stopped_with_cancel(deadline, cancel)
                 .and_then(|_| post_msg(child, WM_MOUSEMOVE, WPARAM(0), lp))
                 .and_then(|_| {
-                    post_msg(child, down_msg, WPARAM(mk_flag), lp)?;
+                    post_msg(child, press_msg, WPARAM(mk_flag), lp)?;
                     release_guard.record_tier2_mouse(child_isize, btn, cx, cy);
                     Ok(())
                 })
@@ -272,6 +317,12 @@ pub fn win_click_with_context(
             }
         }
 
+        let detail = if used_dblclk {
+            format!("child={} dblclk=true", format_hwnd(child_isize))
+        } else {
+            format!("child={}", format_hwnd(child_isize))
+        };
+
         return Ok(ActionResult {
             ok: true,
             tier: 2,
@@ -282,7 +333,7 @@ pub fn win_click_with_context(
             takeover_ms: 0,
             x: Some(x),
             y: Some(y),
-            detail: Some(format!("child={}", format_hwnd(child_isize))),
+            detail: Some(detail),
             verified: None,
             changed_pixels: None,
         });
@@ -330,6 +381,42 @@ pub fn win_click_with_context(
     let (vx, vy, vw, vh) = current_virtual_screen_bounds();
     let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+    if clicks == 0 {
+        if let Err(err) = ensure_not_stopped_with_cancel(deadline, cancel) {
+            let errs = guard.finish();
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+        if let Err(fail) = dispatch_send_input(&[make_mouse_input(nx, ny, 0, move_flags)]) {
+            let errs = guard.finish();
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+        if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
+            let errs = guard.finish();
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+        let takeover_ms = guard.elapsed_ms();
+        let cleanup_errors = guard.finish();
+        cleanup_sink.extend(cleanup_errors.iter().cloned());
+        return Ok(ActionResult {
+            ok: true,
+            tier: 3,
+            method: "win32_fg_hover".to_string(),
+            hwnd,
+            hwnd_hex: format_hwnd(hwnd),
+            takeover_used: true,
+            takeover_ms,
+            x: Some(x),
+            y: Some(y),
+            detail: append_cleanup_to_detail(None, &cleanup_errors),
+            verified: None,
+            changed_pixels: None,
+        });
+    }
+
     let (down_flag, up_flag) = sendinput_mouse_flags(btn);
 
     for i in 0..clicks {
@@ -446,6 +533,7 @@ pub fn win_drag(
         steps,
         step_delay_ms,
         mode,
+        None,
         expected_title,
         None,
         None,
@@ -464,6 +552,7 @@ pub fn win_drag_with_context(
     steps: u32,
     step_delay_ms: u64,
     mode: &str,
+    modifiers: Option<&str>,
     expected_title: Option<&str>,
     deadline: Option<Instant>,
     cancel: Option<&CancelToken>,
@@ -472,10 +561,20 @@ pub fn win_drag_with_context(
     ensure_not_stopped_with_cancel(deadline, cancel)?;
     let btn = parse_mouse_button(button)?;
     let parsed_mode = parse_input_mode(mode)?;
+    let mod_vks = match modifiers {
+        Some(m) => parse_modifier_keys(m)?,
+        None => Vec::new(),
+    };
     let steps = steps.clamp(1, 200);
     let step_delay_ms = step_delay_ms.min(200);
 
-    let use_tier3 = matches!(parsed_mode, InputMode::Foreground);
+    // In "auto" mode, modifier drags (e.g. Alt+drag orbit, Ctrl+drag copy) escalate to Tier 3
+    // because most Win32/Qt/3D/Chromium apps check synchronous GetKeyState() for held modifiers.
+    let use_tier3 = match parsed_mode {
+        InputMode::Foreground => true,
+        InputMode::Background => false,
+        InputMode::Auto => !mod_vks.is_empty(),
+    };
     guard_before_action(hwnd, expected_title, true)?;
 
     let h = hwnd_from_isize(hwnd);
@@ -488,15 +587,32 @@ pub fn win_drag_with_context(
         // viewport boundaries stay coherent on the captured control.
         let (cx2, cy2) = (cx1 + (sx2 - sx1), cy1 + (sy2 - sy1));
         let (down_msg, up_msg, mk_flag) = button_msgs(btn);
+        let mod_mk = mk_modifier_flags(&mod_vks);
         let child_isize = child.0 as isize;
 
         let lp1 = make_lparam(cx1, cy1);
-        // Pre-hover + 30ms settle so custom/GPU canvas controls highlight the target before press.
-        post_msg(child, WM_MOUSEMOVE, WPARAM(0), lp1)?;
-        sleep_checking_esc_and_cancel(30, deadline, cancel)?;
+        for &m in &mod_vks {
+            if let Err(err) = post_key_event(child, m, false) {
+                let errs = release_guard.release_all();
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(append_cleanup_to_err(err, &errs));
+            }
+            release_guard.record_tier2_key(child_isize, m.0);
+        }
 
-        post_msg(child, down_msg, WPARAM(mk_flag), lp1)?;
-        release_guard.record_tier2_mouse(child_isize, btn, cx1, cy1);
+        // Pre-hover + 30ms settle so custom/GPU canvas controls highlight the target before press.
+        if let Err(err) = post_msg(child, WM_MOUSEMOVE, WPARAM(mod_mk), lp1)
+            .and_then(|_| sleep_checking_esc_and_cancel(30, deadline, cancel))
+            .and_then(|_| {
+                post_msg(child, down_msg, WPARAM(mk_flag | mod_mk), lp1)?;
+                release_guard.record_tier2_mouse(child_isize, btn, cx1, cy1);
+                Ok(())
+            })
+        {
+            let errs = release_guard.release_all();
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
 
         for s in 1..=steps {
             if let Err(err) = ensure_not_stopped_with_cancel(deadline, cancel) {
@@ -507,7 +623,12 @@ pub fn win_drag_with_context(
             let t = (s as f64) / (steps as f64);
             let ix = (cx1 as f64 + (cx2 - cx1) as f64 * t).round() as i32;
             let iy = (cy1 as f64 + (cy2 - cy1) as f64 * t).round() as i32;
-            if let Err(err) = post_msg(child, WM_MOUSEMOVE, WPARAM(mk_flag), make_lparam(ix, iy)) {
+            if let Err(err) = post_msg(
+                child,
+                WM_MOUSEMOVE,
+                WPARAM(mk_flag | mod_mk),
+                make_lparam(ix, iy),
+            ) {
                 let errs = release_guard.release_all();
                 cleanup_sink.extend(errs.iter().cloned());
                 return Err(append_cleanup_to_err(err, &errs));
@@ -521,12 +642,26 @@ pub fn win_drag_with_context(
             }
         }
 
-        if let Err(err) = post_msg(child, up_msg, WPARAM(0), make_lparam(cx2, cy2)) {
+        if let Err(err) = post_msg(child, up_msg, WPARAM(mod_mk), make_lparam(cx2, cy2)) {
             let errs = release_guard.release_all();
             cleanup_sink.extend(errs.iter().cloned());
             return Err(append_cleanup_to_err(err, &errs));
         }
         release_guard.mark_mouse_released(btn);
+
+        for &m in mod_vks.iter().rev() {
+            if let Err(err) = post_key_event(child, m, true) {
+                let errs = release_guard.release_all();
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(append_cleanup_to_err(err, &errs));
+            }
+            release_guard.mark_key_released(m.0);
+        }
+
+        let mut detail = format!("child={} steps={steps}", format_hwnd(child_isize));
+        if let Some(m) = modifiers.filter(|s| !s.trim().is_empty()) {
+            detail.push_str(&format!(" modifiers={}", m.trim()));
+        }
 
         return Ok(ActionResult {
             ok: true,
@@ -538,7 +673,7 @@ pub fn win_drag_with_context(
             takeover_ms: 0,
             x: Some(x2),
             y: Some(y2),
-            detail: Some(format!("child={} steps={steps}", format_hwnd(child_isize))),
+            detail: Some(detail),
             verified: None,
             changed_pixels: None,
         });
@@ -590,13 +725,52 @@ pub fn win_drag_with_context(
     let (nx1, ny1) = normalize_virtual_screen_coord(sx1, sy1, vx, vy, vw, vh);
     let (nx2, ny2) = normalize_virtual_screen_coord(sx2, sy2, vx, vy, vw, vh);
 
-    if let Err(fail) = dispatch_send_input(&[make_mouse_input(nx1, ny1, 0, move_flags)]) {
+    if guard.switched_foreground()
+        && let Err(err) = sleep_checking_esc_and_cancel(45, deadline, cancel)
+    {
         let errs = guard.finish();
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(append_cleanup_to_err(err, &errs));
+    }
+
+    if !mod_vks.is_empty() {
+        let mod_downs: Vec<_> = mod_vks
+            .iter()
+            .map(|&vk| make_key_input(vk, false))
+            .collect();
+        match dispatch_send_input(&mod_downs) {
+            Ok(_) => {
+                for &vk in &mod_vks {
+                    release_guard.record_tier3_key(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().take(fail.sent) {
+                    release_guard.record_tier3_key(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+        if let Err(err) = sleep_checking_esc_and_cancel(12, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+    }
+
+    if let Err(fail) = dispatch_send_input(&[make_mouse_input(nx1, ny1, 0, move_flags)]) {
+        let mut errs = release_guard.release_all();
+        errs.extend(guard.finish());
         cleanup_sink.extend(errs.iter().cloned());
         return Err(fail.into_app_error(&errs));
     }
     if let Err(err) = sleep_checking_esc_and_cancel(30, deadline, cancel) {
-        let errs = guard.finish();
+        let mut errs = release_guard.release_all();
+        errs.extend(guard.finish());
         cleanup_sink.extend(errs.iter().cloned());
         return Err(append_cleanup_to_err(err, &errs));
     }
@@ -609,7 +783,8 @@ pub fn win_drag_with_context(
     )]) {
         Ok(_) => release_guard.record_tier3_mouse(btn, nx1, ny1),
         Err(fail) => {
-            let errs = guard.finish();
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
             cleanup_sink.extend(errs.iter().cloned());
             return Err(fail.into_app_error(&errs));
         }
@@ -657,8 +832,39 @@ pub fn win_drag_with_context(
         }
     }
 
+    if !mod_vks.is_empty() {
+        if let Err(err) = sleep_checking_esc_and_cancel(8, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+        let mod_ups: Vec<_> = mod_vks
+            .iter()
+            .rev()
+            .map(|&vk| make_key_input(vk, true))
+            .collect();
+        match dispatch_send_input(&mod_ups) {
+            Ok(_) => {
+                for &vk in mod_vks.iter().rev() {
+                    release_guard.mark_key_released(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().rev().take(fail.sent) {
+                    release_guard.mark_key_released(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+    }
+
     if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
-        let errs = guard.finish();
+        let mut errs = release_guard.release_all();
+        errs.extend(guard.finish());
         cleanup_sink.extend(errs.iter().cloned());
         return Err(append_cleanup_to_err(err, &errs));
     }
@@ -666,6 +872,11 @@ pub fn win_drag_with_context(
     let takeover_ms = guard.elapsed_ms();
     let cleanup_errors = guard.finish();
     cleanup_sink.extend(cleanup_errors.iter().cloned());
+
+    let mut base_detail = format!("steps={steps}");
+    if let Some(m) = modifiers.filter(|s| !s.trim().is_empty()) {
+        base_detail.push_str(&format!(" modifiers={}", m.trim()));
+    }
 
     Ok(ActionResult {
         ok: true,
@@ -677,7 +888,7 @@ pub fn win_drag_with_context(
         takeover_ms,
         x: Some(x2),
         y: Some(y2),
-        detail: append_cleanup_to_detail(Some(format!("steps={steps}")), &cleanup_errors),
+        detail: append_cleanup_to_detail(Some(base_detail), &cleanup_errors),
         verified: None,
         changed_pixels: None,
     })
@@ -832,7 +1043,13 @@ fn post_key_event(hwnd: HWND, vk: VIRTUAL_KEY, up: bool) -> AppResult<()> {
     if up {
         lparam_bits |= (1 << 30) | (1 << 31);
     }
-    let msg = if up { WM_KEYUP } else { WM_KEYDOWN };
+    let msg = if is_alt_vk(vk) {
+        if up { WM_SYSKEYUP } else { WM_SYSKEYDOWN }
+    } else if up {
+        WM_KEYUP
+    } else {
+        WM_KEYDOWN
+    };
     post_msg(
         hwnd,
         msg,
@@ -1127,6 +1344,7 @@ pub fn win_type(
         text,
         mode,
         force_ime_off,
+        false,
         expected_title,
         None,
         None,
@@ -1140,6 +1358,7 @@ pub fn win_type_with_context(
     text: &str,
     mode: &str,
     force_ime_off: bool,
+    paste: bool,
     expected_title: Option<&str>,
     deadline: Option<Instant>,
     cancel: Option<&CancelToken>,
@@ -1149,8 +1368,180 @@ pub fn win_type_with_context(
     let parsed_mode = parse_input_mode(mode)?;
     guard_before_action(hwnd, expected_title, true)?;
 
-    let use_tier3 = matches!(parsed_mode, InputMode::Foreground);
     let h = hwnd_from_isize(hwnd);
+
+    if paste {
+        let clip_guard = clipboard::PrivateClipboardGuard::stage_text(text)?;
+        if matches!(parsed_mode, InputMode::Background) {
+            let target_h = resolve_bg_keyboard_target(h);
+            let target_isize = target_h.0 as isize;
+            if let Err(err) = post_msg(target_h, WM_PASTE, WPARAM(0), LPARAM(0))
+                .and_then(|_| sleep_checking_esc_and_cancel(45, deadline, cancel))
+            {
+                let clip_errs = clip_guard.restore();
+                cleanup_sink.extend(clip_errs.iter().cloned());
+                return Err(append_cleanup_to_err(err, &clip_errs));
+            }
+            let clip_errs = clip_guard.restore();
+            cleanup_sink.extend(clip_errs.iter().cloned());
+            let base_detail = if target_isize != hwnd {
+                format!(
+                    "chars={} paste=true child={}",
+                    text.chars().count(),
+                    format_hwnd(target_isize)
+                )
+            } else {
+                format!("chars={} paste=true", text.chars().count())
+            };
+            return Ok(ActionResult {
+                ok: true,
+                tier: 2,
+                method: "win32_bg_paste".to_string(),
+                hwnd,
+                hwnd_hex: format_hwnd(hwnd),
+                takeover_used: false,
+                takeover_ms: 0,
+                x: None,
+                y: None,
+                detail: append_cleanup_to_detail(Some(base_detail), &clip_errs),
+                verified: None,
+                changed_pixels: None,
+            });
+        }
+
+        let guard = match TakeoverGuard::enter(h, force_ime_off) {
+            Ok(g) => g,
+            Err(err) => {
+                let clip_errs = clip_guard.restore();
+                cleanup_sink.extend(clip_errs.iter().cloned());
+                return Err(append_cleanup_to_err(err, &clip_errs));
+            }
+        };
+        let mut release_guard = InputReleaseGuard::new();
+        let abort_paste = |err: AppError,
+                           release_guard: &mut InputReleaseGuard,
+                           clip_guard: clipboard::PrivateClipboardGuard,
+                           guard: TakeoverGuard,
+                           cleanup_sink: &mut Vec<String>|
+         -> AppError {
+            let mut errs = release_guard.release_all();
+            errs.extend(clip_guard.restore());
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            append_cleanup_to_err(err, &errs)
+        };
+
+        if guard.switched_foreground()
+            && let Err(err) = sleep_checking_esc_and_cancel(55, deadline, cancel)
+        {
+            return Err(abort_paste(
+                err,
+                &mut release_guard,
+                clip_guard,
+                guard,
+                cleanup_sink,
+            ));
+        }
+
+        let vk_v = VIRTUAL_KEY(b'V' as u16);
+        if let Err(fail) = dispatch_send_input(&[make_key_input(VK_CONTROL, false)]) {
+            let mut errs = clip_guard.restore();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+        release_guard.record_tier3_key(VK_CONTROL.0);
+
+        if let Err(err) = sleep_checking_esc_and_cancel(12, deadline, cancel) {
+            return Err(abort_paste(
+                err,
+                &mut release_guard,
+                clip_guard,
+                guard,
+                cleanup_sink,
+            ));
+        }
+        if let Err(fail) = dispatch_send_input(&[make_key_input(vk_v, false)]) {
+            let mut errs = release_guard.release_all();
+            errs.extend(clip_guard.restore());
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+        release_guard.record_tier3_key(vk_v.0);
+
+        if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
+            return Err(abort_paste(
+                err,
+                &mut release_guard,
+                clip_guard,
+                guard,
+                cleanup_sink,
+            ));
+        }
+        if let Err(fail) = dispatch_send_input(&[make_key_input(vk_v, true)]) {
+            let mut errs = release_guard.release_all();
+            errs.extend(clip_guard.restore());
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+        release_guard.mark_key_released(vk_v.0);
+
+        if let Err(err) = sleep_checking_esc_and_cancel(8, deadline, cancel) {
+            return Err(abort_paste(
+                err,
+                &mut release_guard,
+                clip_guard,
+                guard,
+                cleanup_sink,
+            ));
+        }
+        if let Err(fail) = dispatch_send_input(&[make_key_input(VK_CONTROL, true)]) {
+            let mut errs = release_guard.release_all();
+            errs.extend(clip_guard.restore());
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+        release_guard.mark_key_released(VK_CONTROL.0);
+
+        // Give the target app time to read CF_UNICODETEXT before restoring prior clipboard.
+        if let Err(err) = sleep_checking_esc_and_cancel(65, deadline, cancel) {
+            return Err(abort_paste(
+                err,
+                &mut release_guard,
+                clip_guard,
+                guard,
+                cleanup_sink,
+            ));
+        }
+
+        let takeover_ms = guard.elapsed_ms();
+        let mut cleanup_errors = clip_guard.restore();
+        cleanup_errors.extend(guard.finish());
+        cleanup_sink.extend(cleanup_errors.iter().cloned());
+
+        return Ok(ActionResult {
+            ok: true,
+            tier: 3,
+            method: "win32_fg_paste".to_string(),
+            hwnd,
+            hwnd_hex: format_hwnd(hwnd),
+            takeover_used: true,
+            takeover_ms,
+            x: None,
+            y: None,
+            detail: append_cleanup_to_detail(
+                Some(format!("chars={} paste=true", text.chars().count())),
+                &cleanup_errors,
+            ),
+            verified: None,
+            changed_pixels: None,
+        });
+    }
+
+    let use_tier3 = matches!(parsed_mode, InputMode::Foreground);
 
     if !use_tier3 {
         let target_h = resolve_bg_keyboard_target(h);

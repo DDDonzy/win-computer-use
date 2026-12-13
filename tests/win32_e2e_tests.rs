@@ -256,9 +256,9 @@ tree = ui_tree(hwnd, max_depth=8, max_nodes=100)
 box_after_set = None
 apply_node = None
 for n in tree:
-    if n["automation_id"] == "InputBox":
+    if n.get("automation_id") == "InputBox":
         box_after_set = n.get("value")
-    if n["automation_id"] == "ApplyBtn" or n["name"] == "Apply Change":
+    if n.get("automation_id") == "ApplyBtn" or n["name"] == "Apply Change":
         apply_node = n
 
 if apply_node is None:
@@ -289,7 +289,7 @@ diff = img_diff(before["img_id"], after["img_id"], region=[10, 10, roi_w, roi_h]
 tree_after = ui_tree(hwnd, max_depth=8, max_nodes=100)
 status_text = None
 for n in tree_after:
-    if n["automation_id"] == "StatusLabel":
+    if n.get("automation_id") == "StatusLabel":
         status_text = n["name"]
         break
 

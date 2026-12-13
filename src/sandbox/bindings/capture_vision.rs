@@ -1,10 +1,10 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::platform::capture;
 use crate::sandbox::args::ArgExtractor;
 use crate::sandbox::bindings::{EscGuard, StorageHostContext, system::sleep_bounded_checking_esc};
 use crate::sandbox::bridge::serialize_to_json;
 use crate::sandbox::registry::HostFunction;
-use crate::types::{CancelToken, DiffResult};
+use crate::types::{CancelToken, DiffResult, Rect};
 use crate::vision::{
     self, ocr,
     ops::resolve_region,
@@ -32,7 +32,13 @@ pub(crate) fn dispatch(
             let max_dim = ext.default_u32("max_dim")?;
             let path = ext.opt_str("path")?;
             let overwrite = ext.default_bool("overwrite")?;
+            let view = ext.opt_view_id("view")?;
             ext.finish()?;
+            let mapped_region = if let Some(ref vid) = view {
+                Some(views.view_rect_to_physical(vid, Some(hwnd), region)?)
+            } else {
+                region
+            };
             let cap = capture::win_capture_with_options(
                 images,
                 hwnd,
@@ -43,11 +49,16 @@ pub(crate) fn dispatch(
                 deadline,
                 cancel,
             )?;
+            let effective_region = if view.is_some() {
+                mapped_region.map(|r| clamp_rect_to_bounds(r, cap.width, cap.height))
+            } else {
+                mapped_region
+            };
             let preview = image_store::img_for_ai_with_options(
                 images,
                 views,
                 &cap.img_id,
-                region,
+                effective_region,
                 max_dim,
                 path.as_deref(),
                 None,
@@ -104,12 +115,32 @@ pub(crate) fn dispatch(
             let path = ext.opt_str("path")?;
             let summary = ext.opt_str("summary")?;
             let overwrite = ext.default_bool("overwrite")?;
+            let view = ext.opt_view_id("view")?;
             ext.finish()?;
+            let effective_region = if let Some(ref vid) = view {
+                let img = images.get(&img_id)?;
+                let phys = views.view_rect_to_physical(vid, Some(img.hwnd), region)?;
+                let rel_x = phys.x.saturating_sub(img.window_offset_x);
+                let rel_y = phys.y.saturating_sub(img.window_offset_y);
+                if rel_x < 0 || rel_y < 0 {
+                    return Err(AppError::invalid_arg(format!(
+                        "Mapped preview region [{}, {}, {}, {}] lies outside captured image '{img_id}' offset ({}, {})",
+                        phys.x, phys.y, phys.w, phys.h, img.window_offset_x, img.window_offset_y
+                    )));
+                }
+                Some(clamp_rect_to_bounds(
+                    Rect::new(rel_x, rel_y, phys.w, phys.h),
+                    img.width,
+                    img.height,
+                ))
+            } else {
+                region
+            };
             let preview = image_store::img_for_ai_with_options(
                 images,
                 views,
                 &img_id,
-                region,
+                effective_region,
                 max_dim,
                 path.as_deref(),
                 summary.as_deref(),
@@ -277,4 +308,14 @@ pub(crate) fn dispatch(
         }
         _ => unreachable!("non-capture/vision function routed to capture_vision::dispatch"),
     }
+}
+
+fn clamp_rect_to_bounds(r: Rect, max_w: u32, max_h: u32) -> Rect {
+    let mw = max_w.max(1) as i32;
+    let mh = max_h.max(1) as i32;
+    let x1 = r.x.clamp(0, mw - 1);
+    let y1 = r.y.clamp(0, mh - 1);
+    let x2 = r.right().clamp(x1 + 1, mw);
+    let y2 = r.bottom().clamp(y1 + 1, mh);
+    Rect::new(x1, y1, (x2 - x1) as u32, (y2 - y1) as u32)
 }

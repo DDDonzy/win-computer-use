@@ -254,7 +254,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "Optional exact process ID filter.",
             ),
         ],
-        returns: "list[{hwnd, hwnd_hex, pid, title, class_name, process_name, rect:{x,y,w,h}, client_rect:{x,y,w,h}, dpi, visible, minimized, foreground, ...}]",
+        returns: "list[{hwnd, hwnd_hex, pid, title, class_name, process_name, rect:{x,y,w,h}, client_rect:{x,y,w,h}, dpi, visible, minimized, foreground, elevated?, owner_hwnd?, ...}]",
     },
     HostFnSpec {
         func: HostFunction::WinInfo,
@@ -266,7 +266,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
             ParamType::Hwnd,
             "Target window HWND (int or '0x...' str).",
         )],
-        returns: "{hwnd, hwnd_hex, pid, tid, title, class_name, process_name, rect:{x,y,w,h}, client_rect:{x,y,w,h}, extended_bounds:{x,y,w,h}, dpi, visible, minimized, maximized, cloaked, foreground, occluded?, blocker_hwnd?, blocker_title?}",
+        returns: "{hwnd, hwnd_hex, pid, tid, title, class_name, process_name, rect:{x,y,w,h}, client_rect:{x,y,w,h}, extended_bounds:{x,y,w,h}, dpi, visible, minimized, maximized, cloaked, foreground, occluded?, blocker_hwnd?, blocker_title?, elevated?, owner_hwnd?}",
     },
     HostFnSpec {
         func: HostFunction::WinChildren,
@@ -411,7 +411,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::Snap,
         name: "snap",
         group: "capture",
-        summary: "Capture a window at 1:1 resolution and export a cropped/scaled preview PNG in one call (returns preview dict with both view_id and img_id).",
+        summary: "Capture a window at 1:1 resolution and export a compact preview (JPEG by default, lossless PNG if path ends with .png) in one call.",
         params: &[
             req(
                 "hwnd",
@@ -442,8 +442,14 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::Bool(false),
                 "Allow overwriting an existing file.",
             ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional preview dict or view_id to interpret region in preview coords (or reuse its crop if region is None).",
+            ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined, inline_omitted_reason?, method, trusted_for_background}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
     },
     HostFnSpec {
         func: HostFunction::WinCapture,
@@ -468,7 +474,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "method",
                 ParamType::Str,
                 DefaultValue::Str("auto"),
-                "Capture method: 'auto', 'print_window', 'window_bitblt', 'bitblt', or 'screen_bitblt'.",
+                "Capture method: 'auto', 'print_window', 'wgc', 'window_bitblt', 'bitblt', or 'screen_bitblt'.",
             ),
         ],
         returns: "{img_id, width, height, hwnd, hwnd_hex, rect:{x,y,w,h}, client_offset:[x,y], dpi, method, trusted_for_background}",
@@ -509,7 +515,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::ImgForAi,
         name: "img_for_ai",
         group: "capture",
-        summary: "Export a cropped/downscaled preview PNG and register a view_id for automatic coordinate inverse mapping.",
+        summary: "Export a cropped/downscaled preview (JPEG by default, PNG if path ends with .png) and register a view_id for coordinate inverse mapping.",
         params: &[
             req(
                 "img_id",
@@ -546,8 +552,14 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::Bool(false),
                 "Allow overwriting an existing file.",
             ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional preview dict or view_id to interpret region in preview coords (or reuse its crop if region is None).",
+            ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined, inline_omitted_reason?, method, trusted_for_background}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
     },
     // Pure-Rust Vision & OCR
     HostFnSpec {
@@ -757,7 +769,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "Optional list of exact UIA control_type names to collect (e.g. ['Edit', 'Button']).",
             ),
         ],
-        returns: "list[{ref_id, name, control_type, automation_id, class_name, rect:{x,y,w,h}, enabled, patterns, value?, depth}]",
+        returns: "list[{ref_id, name, control_type, rect:{x,y,w,h}, enabled, depth, automation_id?, class_name?, patterns?, value?}]",
     },
     HostFnSpec {
         func: HostFunction::UiInvoke,
@@ -880,7 +892,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "clicks",
                 ParamType::U32,
                 DefaultValue::U32(1),
-                "Number of clicks.",
+                "Number of clicks (0 = hover/move only without pressing).",
             ),
             opt(
                 "mode",
@@ -973,6 +985,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::U64,
                 DefaultValue::U64(0),
                 "Optional post-action settle delay in ms (cancellable).",
+            ),
+            opt(
+                "modifiers",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional held modifier keys during drag as string or list (e.g. 'alt', 'ctrl+shift', ['ctrl', 'shift']).",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?, verified?, changed_pixels?}",
@@ -1097,6 +1115,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::U64,
                 DefaultValue::U64(0),
                 "Optional post-action settle delay in ms (cancellable).",
+            ),
+            opt(
+                "paste",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "If True, stage text in an atomic private clipboard (hidden from Win+V history, prior clipboard restored) and paste via WM_PASTE/Ctrl+V.",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, detail?}",

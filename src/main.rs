@@ -8,6 +8,7 @@ use win_computer_use::mcp::{LiveMcpBackend, McpServer};
 enum CliAction {
     Run(RuntimeConfig),
     PrintConfig(String),
+    PreviewOverlay(u64),
     Help,
     Version,
 }
@@ -23,6 +24,7 @@ fn usage_text() -> &'static str {
         "  --max-turn-ms <MS>        Clamp per-turn compute cap (100..=300000, default 2000)\n",
         "  --export-dir <PATH>       Allow explicit PNG exports inside <PATH> (repeatable)\n",
         "  --print-config [CLIENT]   Print ready-to-use MCP config (generic|claude|codex|cursor|vscode|omp)\n",
+        "  --preview-overlay [SECS]  Display the desktop status overlay banner live (default 3s per state)\n",
         "  -h, --help                Print help information and exit 0\n",
         "  -V, --version             Print version information and exit 0\n"
     )
@@ -95,6 +97,23 @@ where
                 return Err("--print-config client cannot be empty".to_string());
             }
             return Ok(CliAction::PrintConfig(val.to_string()));
+        }
+        if arg == "--preview-overlay" {
+            let secs = match iter.peek() {
+                Some(next) if !next.starts_with('-') => {
+                    let raw = iter.next().unwrap();
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("Invalid integer for --preview-overlay: '{raw}'"))?
+                }
+                _ => 3,
+            };
+            return Ok(CliAction::PreviewOverlay(secs.clamp(1, 15)));
+        }
+        if let Some(val) = arg.strip_prefix("--preview-overlay=") {
+            let secs = val
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid integer for --preview-overlay: '{val}'"))?;
+            return Ok(CliAction::PreviewOverlay(secs.clamp(1, 15)));
         }
         if arg == "--read-only" {
             cfg.read_only = true;
@@ -172,6 +191,12 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        }
+        Ok(CliAction::PreviewOverlay(secs)) => {
+            init_dpi_awareness();
+            let _ = try_switch_to_default_desktop();
+            win_computer_use::platform::overlay::preview_overlay_demo(secs);
+            return;
         }
         Ok(CliAction::Run(cfg)) => cfg,
         Err(msg) => {
@@ -269,6 +294,19 @@ mod tests {
             parse_cli_args(["win-computer-use", "--print-config=vscode"]).unwrap(),
             CliAction::PrintConfig("vscode".to_string())
         );
+        assert_eq!(
+            parse_cli_args(["win-computer-use", "--preview-overlay"]).unwrap(),
+            CliAction::PreviewOverlay(3)
+        );
+        assert_eq!(
+            parse_cli_args(["win-computer-use", "--preview-overlay", "5"]).unwrap(),
+            CliAction::PreviewOverlay(5)
+        );
+        assert_eq!(
+            parse_cli_args(["win-computer-use", "--preview-overlay=99"]).unwrap(),
+            CliAction::PreviewOverlay(15)
+        );
+        assert!(parse_cli_args(["win-computer-use", "--preview-overlay=abc"]).is_err());
 
         let generic = render_client_config("generic", "C:\\bin\\win-computer-use.exe").unwrap();
         assert!(generic.contains("win-computer-use"));

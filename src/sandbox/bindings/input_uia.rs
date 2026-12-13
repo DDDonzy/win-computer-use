@@ -367,10 +367,18 @@ pub(crate) fn dispatch(
             let expected_title = ext.opt_str("expected_title")?;
             let verify_region = ext.opt_rect("verify_region")?;
             let wait_ms = ext.default_u64("wait_ms")?;
+            let modifiers = ext.opt_str_or_str_list("modifiers")?;
             ext.finish()?;
 
             let parsed_mode = input::parse_input_mode(&mode)?;
-            if no_foreground && parsed_mode == InputMode::Foreground {
+            let has_modifiers = match modifiers.as_deref() {
+                Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
+                None => false,
+            };
+            if no_foreground
+                && (parsed_mode == InputMode::Foreground
+                    || (parsed_mode == InputMode::Auto && has_modifiers))
+            {
                 return Err(AppError::guardrail(
                     "foreground_disabled",
                     "Foreground takeover mode is disabled because --no-foreground is active",
@@ -399,6 +407,7 @@ pub(crate) fn dispatch(
                 steps,
                 step_delay_ms,
                 &mode,
+                modifiers.as_deref(),
                 expected_title.as_deref(),
                 Some(deadline),
                 Some(cancel),
@@ -428,6 +437,7 @@ pub(crate) fn dispatch(
                         steps,
                         step_delay_ms,
                         "foreground",
+                        modifiers.as_deref(),
                         expected_title.as_deref(),
                         Some(deadline),
                         Some(cancel),
@@ -604,8 +614,13 @@ pub(crate) fn dispatch(
             let force_ime_off = ext.default_bool("force_ime_off")?;
             let expected_title = ext.opt_str("expected_title")?;
             let wait_ms = ext.default_u64("wait_ms")?;
+            let paste = ext.default_bool("paste")?;
             ext.finish()?;
-            if no_foreground && input::parse_input_mode(&mode)? == InputMode::Foreground {
+            let parsed_mode = input::parse_input_mode(&mode)?;
+            if no_foreground
+                && (parsed_mode == InputMode::Foreground
+                    || (paste && parsed_mode == InputMode::Auto))
+            {
                 return Err(AppError::guardrail(
                     "foreground_disabled",
                     "win_type foreground takeover is disabled because --no-foreground is active",
@@ -618,6 +633,7 @@ pub(crate) fn dispatch(
                 &text,
                 &mode,
                 force_ime_off,
+                paste,
                 expected_title.as_deref(),
                 Some(deadline),
                 Some(cancel),

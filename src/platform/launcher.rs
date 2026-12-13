@@ -564,6 +564,8 @@ mod tests {
             occluded: None,
             blocker_hwnd: None,
             blocker_title: None,
+            elevated: None,
+            owner_hwnd: None,
         };
         let mut w_new = w_old.clone();
         w_new.hwnd = 0x200;
@@ -610,6 +612,8 @@ mod tests {
             occluded: None,
             blocker_hwnd: None,
             blocker_title: None,
+            elevated: None,
+            owner_hwnd: None,
         };
         let mut target_gui = transient_console.clone();
         target_gui.hwnd = 0x400;

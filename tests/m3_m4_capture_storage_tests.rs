@@ -18,6 +18,11 @@ use win_computer_use::vision::store::{
 };
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_MAGIC: &[u8; 3] = &[0xFF, 0xD8, 0xFF];
+
+fn is_valid_preview_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(JPEG_MAGIC) || bytes.starts_with(PNG_MAGIC)
+}
 
 fn unique_test_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -153,9 +158,10 @@ len(previews)
         );
         let disk_bytes = std::fs::read(p).unwrap();
         assert!(
-            disk_bytes.starts_with(PNG_MAGIC),
-            "Preview {idx} disk file is not a valid PNG"
+            is_valid_preview_image(&disk_bytes),
+            "Preview {idx} disk file is not a valid JPEG/PNG"
         );
+        assert_eq!(preview.mime_type.as_deref(), Some("image/jpeg"));
         assert_eq!(preview.method, "print_window");
         assert!(preview.trusted_for_background);
 
@@ -216,7 +222,8 @@ fn r4_return_image_false_marks_return_image_false_reason_with_valid_disk_png() {
     );
     assert_eq!(preview.base64_png, None);
     let disk_bytes = std::fs::read(&preview.path).unwrap();
-    assert!(disk_bytes.starts_with(PNG_MAGIC));
+    assert!(is_valid_preview_image(&disk_bytes));
+    assert_eq!(preview.mime_type.as_deref(), Some("image/jpeg"));
 }
 
 // ============================================================================

@@ -320,13 +320,13 @@ else:
         assert_eq!(
             content_with_img.len(),
             2,
-            "return_image=true must attach an inline image/png block"
+            "return_image=true must attach an inline image block"
         );
         assert_eq!(content_with_img[1]["type"], "image");
-        assert_eq!(content_with_img[1]["mimeType"], "image/png");
+        assert_eq!(content_with_img[1]["mimeType"], "image/jpeg");
         assert!(
             !content_with_img[1]["data"].as_str().unwrap().is_empty(),
-            "inline PNG base64 must be non-empty"
+            "inline preview base64 must be non-empty"
         );
         if let Some(preview_path) = exec_with_img_json["images"]
             .as_array()

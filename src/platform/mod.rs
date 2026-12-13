@@ -5,4 +5,5 @@ pub mod input;
 pub mod launcher;
 pub mod overlay;
 pub mod uia;
+pub mod wgc;
 pub mod window;

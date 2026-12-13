@@ -9,11 +9,11 @@ Works with **any MCP-compatible AI Agent** — Claude Code, OpenAI Codex CLI, Cu
   - `computer_capabilities` (read-only): DPI awareness, monitors, `WinSta0\Default`, foreground IME, WinRT OCR languages, tiers, limits, and session state.
   - `computer_exec`: persistent in-process RustPython sandbox exposing **25 host functions** (`img_id`, `view_id`, and variables persist across calls; `import time; time.sleep(s)` is cancellable).
 - **Non-Intrusive Background-First 3-Tier Input**:
-  - **Tier 1 (COM UIA)**: `ui_tree`, `ui_invoke`, `ui_set_value` — focus-free and IME-immune.
-  - **Tier 2 (Win32 Background — Default)**: `win_click`, `win_drag`, `win_scroll`, `win_type`, and single-key `win_press` work behind covering windows without stealing foreground focus; optional `verify_region` verifies effect and auto-falls back to Tier 3 only when needed.
+  - **Tier 1 (COM UIA)**: `ui_tree`, `ui_invoke`, `ui_set_value` — cached batch COM traversal (`IUIAutomationCacheRequest`), `AutoSetFocus=false`, focus-free and IME-immune.
+  - **Tier 2 (Win32 Background — Default)**: `win_click` (with `WM_*BUTTONDBLCLK` double-click), `win_drag` (with optional `modifiers`), `win_scroll`, `win_type` (or atomic private clipboard `paste=True` hidden from `Win+V` history), and single-key `win_press` work behind covering windows without stealing foreground focus; optional `verify_region` verifies effect and auto-falls back to Tier 3 only when needed.
   - **Tier 3 (Foreground Fallback)**: staged chord pacing + automatic focus/IME restore + LIFO `InputReleaseGuard`.
 - **In-Memory 1:1 DPI Vision & Offline OCR**:
-  - PerMonitorV2 `PrintWindow` / `BitBlt` capture, local pixel/diff/color-cluster analysis, offline Windows WinRT OCR, scaled `img_for_ai` previews with automatic `view=` inverse coordinate mapping.
+  - PerMonitorV2 `PrintWindow` → `Windows.Graphics.Capture (WGC)` → `BitBlt` background capture chain, UIPI elevation (`elevated`) and popup ownership (`owner_hwnd`) metadata, local pixel/diff/color-cluster analysis, offline Windows WinRT OCR with CJK whitespace cleanup, compact JPEG previews via `snap()` / `img_for_ai()` (lossless PNG via `img_save` or `.png` paths) with automatic `view=` inverse coordinate mapping.
 - **Stateless `Esc` Emergency Stop & Status Overlay**:
   - Physical `Esc` during active execution immediately aborts, releases held inputs, restores focus/IME, cancels queued calls, and returns `user_aborted` with zero modal popups and zero sticky locks.
 - **Self-Contained Universal MCP Protocol**:
@@ -24,11 +24,23 @@ Works with **any MCP-compatible AI Agent** — Claude Code, OpenAI Codex CLI, Cu
 
 ## Installation
 
-### Option 1: Download Prebuilt Binary (Windows x64)
+### Option 1: One-Click Cross-Host Installer (Recommended)
+
+Downloads the latest GitHub Release binary into `%USERPROFILE%\mcp\win-computer-use\win-computer-use.exe`, verifies MCP handshake, and configures detected agents (AGY, OMP, Codex CLI, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Client auto
+# Or build locally from source:
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -FromSource -Client auto
+```
+
+For agent-driven installation instructions, see [`AGENT_INSTALL.md`](AGENT_INSTALL.md).
+
+### Option 2: Download Prebuilt Binary (Windows x64)
 
 Download `win-computer-use.exe` directly from [GitHub Releases](https://github.com/DDDonzy/win-computer-use/releases/latest) and place it in any folder (e.g., `C:\Tools\win-computer-use\win-computer-use.exe`).
 
-### Option 2: Build from Source
+### Option 3: Build from Source
 
 Requires Rust `1.98+` on Windows:
 
@@ -121,6 +133,7 @@ win-computer-use [OPTIONS]
   --max-turn-ms <MS>        Clamp per-turn compute cap (100..=300000, default 2000)
   --export-dir <PATH>       Allow explicit PNG exports inside <PATH> (repeatable)
   --print-config [CLIENT]   Print ready-to-use MCP config (generic|claude|codex|cursor|vscode|omp)
+  --preview-overlay [SECS]  Display the desktop status overlay banner live (default 3s per state)
   -h, --help                Print help information
   -V, --version             Print version information
 ```

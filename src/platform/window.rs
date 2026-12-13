@@ -5,15 +5,17 @@ pub use crate::platform::desktop::{
 use crate::types::{GuardStatus, ImeInfo, Rect, WindowInfo, format_hwnd};
 use std::collections::HashSet;
 use std::ffi::c_void;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use std::sync::OnceLock;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
@@ -23,11 +25,11 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GW_CHILD, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetClientRect,
+    GW_CHILD, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetClientRect,
     GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    IsWindowVisible, IsZoomed, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, ShowWindow,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::PWSTR;
 
@@ -97,12 +99,66 @@ pub fn get_process_image_name(pid: u32) -> String {
             PWSTR(buf.as_mut_ptr()),
             &mut size,
         );
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        let _ = CloseHandle(handle);
         if ok.is_err() || size == 0 {
             return String::new();
         }
         let full = String::from_utf16_lossy(&buf[..size as usize]);
         full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
+    }
+}
+
+fn query_token_elevated(process_handle: HANDLE) -> Option<bool> {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(process_handle, TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok.then_some(elevation.TokenIsElevated != 0)
+    }
+}
+
+pub fn is_current_process_elevated() -> bool {
+    static SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
+    *SELF_ELEVATED
+        .get_or_init(|| unsafe { query_token_elevated(GetCurrentProcess()).unwrap_or(false) })
+}
+
+pub fn is_process_elevated(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    if pid == std::process::id() {
+        return Some(is_current_process_elevated());
+    }
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let elevated = query_token_elevated(handle);
+                let _ = CloseHandle(handle);
+                elevated
+            }
+            Err(err) => {
+                // ERROR_ACCESS_DENIED (5) while our process is non-elevated indicates a
+                // higher-privilege/PPL target subject to UIPI input blocking.
+                if err.code().0 as u32 == 0x8007_0005 && !is_current_process_elevated() {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -179,6 +235,11 @@ pub fn inspect_window_with_fg(hwnd: HWND, fg_hwnd: HWND) -> Option<WindowInfo> {
         let title = get_window_text_string(hwnd);
         let class_name = get_class_name_string(hwnd);
         let process_name = get_process_image_name(pid);
+        let elevated = is_process_elevated(pid).filter(|&e| e);
+        let owner_hwnd = GetWindow(hwnd, GW_OWNER)
+            .ok()
+            .filter(|o| !o.is_invalid() && o.0 as isize != 0)
+            .map(isize_from_hwnd);
         let hwnd_val = isize_from_hwnd(hwnd);
 
         Some(WindowInfo {
@@ -201,6 +262,8 @@ pub fn inspect_window_with_fg(hwnd: HWND, fg_hwnd: HWND) -> Option<WindowInfo> {
             occluded: None,
             blocker_hwnd: None,
             blocker_title: None,
+            elevated,
+            owner_hwnd,
         })
     }
 }
@@ -823,50 +886,10 @@ pub fn win_focus(hwnd: isize) -> AppResult<bool> {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-
-        let fg = GetForegroundWindow();
-        if fg == h {
-            return Ok(true);
-        }
-
-        let _ = SetForegroundWindow(h);
-        if GetForegroundWindow() == h {
-            return Ok(true);
-        }
-
-        let curr_tid = GetCurrentThreadId();
-        let fg_tid = if !fg.is_invalid() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let target_tid = GetWindowThreadProcessId(h, None);
-
-        let attached_fg = if fg_tid != 0 && fg_tid != curr_tid {
-            windows::Win32::System::Threading::AttachThreadInput(curr_tid, fg_tid, true).as_bool()
-        } else {
-            false
-        };
-        let attached_target = if target_tid != 0 && target_tid != curr_tid && target_tid != fg_tid {
-            windows::Win32::System::Threading::AttachThreadInput(curr_tid, target_tid, true)
-                .as_bool()
-        } else {
-            false
-        };
-
-        let _ = BringWindowToTop(h);
-        let _ = SetForegroundWindow(h);
-
-        if attached_target {
-            let _ =
-                windows::Win32::System::Threading::AttachThreadInput(curr_tid, target_tid, false);
-        }
-        if attached_fg {
-            let _ = windows::Win32::System::Threading::AttachThreadInput(curr_tid, fg_tid, false);
-        }
-
-        Ok(GetForegroundWindow() == h)
     }
+    Ok(crate::platform::input::takeover::try_focus_window_hardened(
+        h,
+    ))
 }
 
 pub fn get_ime_open(hwnd: HWND) -> Option<bool> {
@@ -981,6 +1004,8 @@ mod tests {
             occluded: None,
             blocker_hwnd: None,
             blocker_title: None,
+            elevated: None,
+            owner_hwnd: None,
         }
     }
 

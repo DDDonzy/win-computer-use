@@ -1,4 +1,7 @@
-use crate::config::{MAX_ORPHANED_WORKERS_PER_KIND, WORKER_OP_TIMEOUT_MS};
+use crate::config::{
+    MAX_ORPHANED_UIA_READ_WORKERS, MAX_ORPHANED_WORKERS_PER_KIND, UIA_TRANSACTION_TIMEOUT_MS,
+    WORKER_OP_TIMEOUT_MS,
+};
 use crate::error::{AppError, AppResult};
 use crate::platform::desktop::try_switch_thread_desktop_to_default;
 use crate::platform::input::is_emergency_stopped;
@@ -16,22 +19,25 @@ use windows::Win32::System::Com::{
     CoUninitialize, SAFEARRAY,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
-    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
-    UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2,
+    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HeaderControlTypeId,
+    UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_ScrollBarControlTypeId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+    UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
+    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
 };
 use windows::core::{BSTR, HRESULT, Interface};
 
@@ -166,6 +172,13 @@ fn spawn_uia_sta_worker(active_orphaned: Arc<AtomicUsize>) -> AppResult<WorkerHa
                     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) };
                 let uia = match uia_res {
                     Ok(u) => {
+                        // Disable UIA AutoSetFocus so pattern queries/actions do not steal
+                        // foreground focus, and cap individual COM provider transaction stalls.
+                        if let Ok(uia2) = u.cast::<IUIAutomation2>() {
+                            let _ = unsafe { uia2.SetAutoSetFocus(false) };
+                            let _ =
+                                unsafe { uia2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS) };
+                        }
                         let _ = init_tx.send(Ok(()));
                         u
                     }
@@ -321,7 +334,13 @@ impl UiaClient {
             ));
         }
 
-        if self.inner.active_orphaned.load(Ordering::Acquire) >= MAX_ORPHANED_WORKERS_PER_KIND {
+        let orphan_limit = if is_write {
+            MAX_ORPHANED_WORKERS_PER_KIND
+        } else {
+            MAX_ORPHANED_UIA_READ_WORKERS
+        };
+
+        if self.inner.active_orphaned.load(Ordering::Acquire) >= orphan_limit {
             return Err(AppError::guardrail(
                 "worker_busy",
                 "UIA STA worker is currently busy with an orphaned timed-out operation",
@@ -335,7 +354,7 @@ impl UiaClient {
             .map_err(|_| AppError::internal("UIA client mutex poisoned"))?;
 
         if guard.is_none() {
-            if self.inner.active_orphaned.load(Ordering::Acquire) >= MAX_ORPHANED_WORKERS_PER_KIND {
+            if self.inner.active_orphaned.load(Ordering::Acquire) >= orphan_limit {
                 return Err(AppError::guardrail(
                     "worker_busy",
                     "UIA STA worker is currently busy with an orphaned timed-out operation",
@@ -780,24 +799,71 @@ struct ElementMeta {
     native_hwnd: isize,
 }
 
-fn read_element_meta(el: &IUIAutomationElement, tree_path: String) -> ElementMeta {
+fn build_cache_request(
+    uia: &IUIAutomation,
+    include_patterns: bool,
+) -> AppResult<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = uia
+            .CreateCacheRequest()
+            .map_err(|e| AppError::win32(format!("UIA CreateCacheRequest failed: {e}")))?;
+        for prop in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_NativeWindowHandlePropertyId,
+        ] {
+            let _ = req.AddProperty(prop);
+        }
+        if include_patterns {
+            let _ = req.AddProperty(UIA_ValueValuePropertyId);
+            for pat in [
+                UIA_InvokePatternId,
+                UIA_ValuePatternId,
+                UIA_SelectionItemPatternId,
+                UIA_TogglePatternId,
+                UIA_ExpandCollapsePatternId,
+                UIA_ScrollPatternId,
+            ] {
+                let _ = req.AddPattern(pat);
+            }
+        }
+        Ok(req)
+    }
+}
+
+fn read_element_meta_cached(
+    el: &IUIAutomationElement,
+    tree_path: String,
+    load_runtime_id: bool,
+) -> ElementMeta {
     unsafe {
         let name = el
-            .CurrentName()
+            .CachedName()
+            .or_else(|_| el.CurrentName())
             .map(|b| String::from_utf16_lossy(&b))
             .unwrap_or_default();
-        let ct_id = el.CurrentControlType().unwrap_or(UIA_CustomControlTypeId);
+        let ct_id = el
+            .CachedControlType()
+            .or_else(|_| el.CurrentControlType())
+            .unwrap_or(UIA_CustomControlTypeId);
         let control_type = control_type_name(ct_id).to_string();
         let automation_id = el
-            .CurrentAutomationId()
+            .CachedAutomationId()
+            .or_else(|_| el.CurrentAutomationId())
             .map(|b| String::from_utf16_lossy(&b))
             .unwrap_or_default();
         let class_name = el
-            .CurrentClassName()
+            .CachedClassName()
+            .or_else(|_| el.CurrentClassName())
             .map(|b| String::from_utf16_lossy(&b))
             .unwrap_or_default();
         let rect = el
-            .CurrentBoundingRectangle()
+            .CachedBoundingRectangle()
+            .or_else(|_| el.CurrentBoundingRectangle())
             .map(|r: RECT| Rect {
                 x: r.left,
                 y: r.top,
@@ -805,12 +871,21 @@ fn read_element_meta(el: &IUIAutomationElement, tree_path: String) -> ElementMet
                 h: (r.bottom - r.top).max(0) as u32,
             })
             .unwrap_or_default();
-        let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let enabled = el
+            .CachedIsEnabled()
+            .or_else(|_| el.CurrentIsEnabled())
+            .map(|b| b.as_bool())
+            .unwrap_or(true);
         let native_hwnd = el
-            .CurrentNativeWindowHandle()
+            .CachedNativeWindowHandle()
+            .or_else(|_| el.CurrentNativeWindowHandle())
             .map(isize_from_hwnd)
             .unwrap_or(0);
-        let runtime_id = read_runtime_id(el);
+        let runtime_id = if load_runtime_id {
+            read_runtime_id(el)
+        } else {
+            None
+        };
         let ref_id = runtime_id.clone().unwrap_or_else(|| tree_path.clone());
 
         ElementMeta {
@@ -828,20 +903,20 @@ fn read_element_meta(el: &IUIAutomationElement, tree_path: String) -> ElementMet
     }
 }
 
-fn probe_patterns_and_value(
+fn probe_cached_patterns_and_value(
     el: &IUIAutomationElement,
     control_type: &str,
 ) -> (Vec<String>, Option<String>) {
     let mut patterns = Vec::new();
     let mut value = None;
     unsafe {
-        if el.GetCurrentPattern(UIA_InvokePatternId).is_ok() {
+        if el.GetCachedPattern(UIA_InvokePatternId).is_ok() {
             patterns.push("Invoke".to_string());
         }
-        if let Ok(unk) = el.GetCurrentPattern(UIA_ValuePatternId) {
+        if let Ok(unk) = el.GetCachedPattern(UIA_ValuePatternId) {
             patterns.push("Value".to_string());
             if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>()
-                && let Ok(v) = vp.CurrentValue()
+                && let Ok(v) = vp.CachedValue().or_else(|_| vp.CurrentValue())
             {
                 let text = String::from_utf16_lossy(&v);
                 let keep_empty = matches!(
@@ -853,16 +928,16 @@ fn probe_patterns_and_value(
                 }
             }
         }
-        if el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() {
+        if el.GetCachedPattern(UIA_SelectionItemPatternId).is_ok() {
             patterns.push("SelectionItem".to_string());
         }
-        if el.GetCurrentPattern(UIA_TogglePatternId).is_ok() {
+        if el.GetCachedPattern(UIA_TogglePatternId).is_ok() {
             patterns.push("Toggle".to_string());
         }
-        if el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok() {
+        if el.GetCachedPattern(UIA_ExpandCollapsePatternId).is_ok() {
             patterns.push("ExpandCollapse".to_string());
         }
-        if el.GetCurrentPattern(UIA_ScrollPatternId).is_ok() {
+        if el.GetCachedPattern(UIA_ScrollPatternId).is_ok() {
             patterns.push("Scroll".to_string());
         }
     }
@@ -970,8 +1045,9 @@ fn handle_ui_tree(
     control_types: Option<&[String]>,
 ) -> AppResult<Vec<UiaElement>> {
     let _ = win_info(hwnd)?;
-    let root = unsafe { uia.ElementFromHandle(hwnd_from_isize(hwnd)) }
-        .map_err(|e| AppError::win32(format!("UIA ElementFromHandle failed: {e}")))?;
+    let cache_req = build_cache_request(uia, true)?;
+    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd_from_isize(hwnd), &cache_req) }
+        .map_err(|e| AppError::win32(format!("UIA ElementFromHandleBuildCache failed: {e}")))?;
     let walker = unsafe { uia.ControlViewWalker() }
         .map_err(|e| AppError::win32(format!("UIA ControlViewWalker failed: {e}")))?;
 
@@ -982,6 +1058,7 @@ fn handle_ui_tree(
 
     walk_tree_collect(
         &walker,
+        &cache_req,
         &root,
         0,
         max_depth,
@@ -1001,6 +1078,7 @@ fn handle_ui_tree(
 #[allow(clippy::too_many_arguments)]
 fn walk_tree_collect(
     walker: &IUIAutomationTreeWalker,
+    cache_req: &IUIAutomationCacheRequest,
     el: &IUIAutomationElement,
     depth: u32,
     max_depth: u32,
@@ -1018,7 +1096,7 @@ fn walk_tree_collect(
     }
     *visited += 1;
 
-    let meta = read_element_meta(el, tree_path.clone());
+    let meta = read_element_meta_cached(el, tree_path.clone(), false);
     let passes_basic = element_matches_filter(&meta, filter)
         && matches_control_types(&meta.control_type, control_types);
     if passes_basic {
@@ -1026,12 +1104,13 @@ fn walk_tree_collect(
             || is_interactive_control_type(&meta.control_type)
             || !is_non_interactive_control_type(&meta.control_type);
         if should_probe {
-            let (patterns, value) = probe_patterns_and_value(el, &meta.control_type);
+            let (patterns, value) = probe_cached_patterns_and_value(el, &meta.control_type);
             let keep = !interactive_only
                 || should_keep_interactive_node(&meta.control_type, &patterns, &meta.name);
             if keep {
+                let ref_id = read_runtime_id(el).unwrap_or(meta.ref_id);
                 out.push(UiaElement {
-                    ref_id: meta.ref_id,
+                    ref_id,
                     name: meta.name,
                     control_type: meta.control_type,
                     automation_id: meta.automation_id,
@@ -1055,7 +1134,7 @@ fn walk_tree_collect(
     let explicitly_wants_list_items = filter.map(str::trim).is_some_and(|s| !s.is_empty())
         || control_types.is_some_and(|ts| ts.iter().any(|t| is_list_item_type(t.trim())));
 
-    let mut child_opt = unsafe { walker.GetFirstChildElement(el).ok() };
+    let mut child_opt = unsafe { walker.GetFirstChildElementBuildCache(el, cache_req).ok() };
     let mut type_counts: HashMap<String, usize> = HashMap::new();
     while let Some(child) = child_opt {
         if out.len() >= max_nodes || *visited >= 10_000 || Instant::now() >= deadline {
@@ -1063,7 +1142,8 @@ fn walk_tree_collect(
         }
         let ct = unsafe {
             child
-                .CurrentControlType()
+                .CachedControlType()
+                .or_else(|_| child.CurrentControlType())
                 .unwrap_or(UIA_CustomControlTypeId)
         };
         let ct_str = control_type_name(ct);
@@ -1076,7 +1156,11 @@ fn walk_tree_collect(
             MAX_REPEATED_LIST_ITEMS_PER_PARENT
         };
         if !explicitly_wants_list_items && is_list_item_type(ct_str) && idx >= list_cap {
-            child_opt = unsafe { walker.GetNextSiblingElement(&child).ok() };
+            child_opt = unsafe {
+                walker
+                    .GetNextSiblingElementBuildCache(&child, cache_req)
+                    .ok()
+            };
             continue;
         }
 
@@ -1084,6 +1168,7 @@ fn walk_tree_collect(
 
         walk_tree_collect(
             walker,
+            cache_req,
             &child,
             depth + 1,
             max_depth,
@@ -1097,7 +1182,11 @@ fn walk_tree_collect(
             out,
         );
 
-        child_opt = unsafe { walker.GetNextSiblingElement(&child).ok() };
+        child_opt = unsafe {
+            walker
+                .GetNextSiblingElementBuildCache(&child, cache_req)
+                .ok()
+        };
     }
 }
 
@@ -1165,10 +1254,15 @@ fn resolve_target_element(
         ));
     }
 
-    let root = unsafe { uia.ElementFromHandle(hwnd_from_isize(hwnd)) }
-        .map_err(|e| AppError::win32(format!("UIA ElementFromHandle failed: {e}")))?;
+    let cache_req = build_cache_request(uia, false)?;
+    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd_from_isize(hwnd), &cache_req) }
+        .map_err(|e| AppError::win32(format!("UIA ElementFromHandleBuildCache failed: {e}")))?;
     let walker = unsafe { uia.ControlViewWalker() }
         .map_err(|e| AppError::win32(format!("UIA ControlViewWalker failed: {e}")))?;
+
+    let wants_runtime_id = ref_id
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && !s.starts_with('/'));
 
     let mut exact_match: Option<(IUIAutomationElement, ElementMeta)> = None;
     let mut substr_match: Option<(IUIAutomationElement, ElementMeta)> = None;
@@ -1178,9 +1272,11 @@ fn resolve_target_element(
     #[allow(clippy::too_many_arguments)]
     fn search_walk(
         walker: &IUIAutomationTreeWalker,
+        cache_req: &IUIAutomationCacheRequest,
         el: &IUIAutomationElement,
         depth: u32,
         tree_path: String,
+        wants_runtime_id: bool,
         ref_id: Option<&str>,
         name: Option<&str>,
         automation_id: Option<&str>,
@@ -1195,7 +1291,7 @@ fn resolve_target_element(
         }
         *visited += 1;
 
-        let meta = read_element_meta(el, tree_path.clone());
+        let meta = read_element_meta_cached(el, tree_path.clone(), wants_runtime_id);
         match evaluate_selector(&meta, ref_id, name, automation_id, control_type) {
             Some(MatchQuality::Exact) => {
                 *exact_match = Some((el.clone(), meta));
@@ -1211,7 +1307,7 @@ fn resolve_target_element(
             return;
         }
 
-        let mut child_opt = unsafe { walker.GetFirstChildElement(el).ok() };
+        let mut child_opt = unsafe { walker.GetFirstChildElementBuildCache(el, cache_req).ok() };
         let mut type_counts: HashMap<String, usize> = HashMap::new();
         while let Some(child) = child_opt {
             if exact_match.is_some() || *visited >= 15_000 || Instant::now() >= deadline {
@@ -1219,7 +1315,8 @@ fn resolve_target_element(
             }
             let ct = unsafe {
                 child
-                    .CurrentControlType()
+                    .CachedControlType()
+                    .or_else(|_| child.CurrentControlType())
                     .unwrap_or(UIA_CustomControlTypeId)
             };
             let ct_str = control_type_name(ct);
@@ -1229,9 +1326,11 @@ fn resolve_target_element(
 
             search_walk(
                 walker,
+                cache_req,
                 &child,
                 depth + 1,
                 child_path,
+                wants_runtime_id,
                 ref_id,
                 name,
                 automation_id,
@@ -1241,15 +1340,21 @@ fn resolve_target_element(
                 exact_match,
                 substr_match,
             );
-            child_opt = unsafe { walker.GetNextSiblingElement(&child).ok() };
+            child_opt = unsafe {
+                walker
+                    .GetNextSiblingElementBuildCache(&child, cache_req)
+                    .ok()
+            };
         }
     }
 
     search_walk(
         &walker,
+        &cache_req,
         &root,
         0,
         "/Window[0]".to_string(),
+        wants_runtime_id,
         ref_id,
         name,
         automation_id,
@@ -1260,8 +1365,14 @@ fn resolve_target_element(
         &mut substr_match,
     );
 
-    if let Some(found) = exact_match.or(substr_match) {
-        Ok(found)
+    if let Some((el, mut meta)) = exact_match.or(substr_match) {
+        if meta.runtime_id.is_none()
+            && let Some(rid) = read_runtime_id(&el)
+        {
+            meta.ref_id = rid.clone();
+            meta.runtime_id = Some(rid);
+        }
+        Ok((el, meta))
     } else {
         Err(AppError::not_found(format!(
             "No matching UIA element inside window {}",
@@ -1634,7 +1745,36 @@ mod tests {
             .unwrap_err();
         assert_eq!(write_err.code, "uia_write_unknown");
 
-        // Read-only UIA query fails fast with worker_busy while orphan is still alive.
+        // Read-only UIA query recovers via a fresh worker while below MAX_ORPHANED_UIA_READ_WORKERS.
+        let read_err = client.ui_tree(0, 2, 10, None).unwrap_err();
+        assert_eq!(read_err.code, "window_closed");
+
+        // Saturating all MAX_ORPHANED_UIA_READ_WORKERS enforces worker_busy on subsequent reads.
+        while client.active_orphaned_count() < MAX_ORPHANED_UIA_READ_WORKERS {
+            let (tx_r, rx_r) = mpsc::channel();
+            let gen_r = client
+                .ensure_worker_and_send(false, |gen_id, _| UiaCommand::TestDelay {
+                    gen_id,
+                    sleep_dur: Duration::from_millis(350),
+                    write_guard: None,
+                    reply: tx_r,
+                })
+                .unwrap();
+            let r_err = client
+                .wait_reply(
+                    gen_r,
+                    &rx_r,
+                    Instant::now() + Duration::from_millis(40),
+                    &CancelToken::new(),
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(r_err.code, "timeout");
+        }
+        assert_eq!(
+            client.active_orphaned_count(),
+            MAX_ORPHANED_UIA_READ_WORKERS
+        );
         let busy_err = client.ui_tree(0, 2, 10, None).unwrap_err();
         assert_eq!(busy_err.code, "worker_busy");
 

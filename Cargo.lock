@@ -15,20 +15,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aae1277d39aeec15cb388266ecc24b11c80469deae6067e17a1a7aa9e5c1f234"
 
 [[package]]
-name = "win-computer-use"
-version = "0.7.1"
-dependencies = [
- "base64",
- "png",
- "rustpython-pylib",
- "rustpython-stdlib",
- "rustpython-vm",
- "serde",
- "serde_json",
- "windows",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2699,6 +2685,20 @@ name = "widestring"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+
+[[package]]
+name = "win-computer-use"
+version = "0.8.0"
+dependencies = [
+ "base64",
+ "png",
+ "rustpython-pylib",
+ "rustpython-stdlib",
+ "rustpython-vm",
+ "serde",
+ "serde_json",
+ "windows",
+]
 
 [[package]]
 name = "windows"

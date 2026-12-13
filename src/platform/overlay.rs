@@ -8,14 +8,15 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, mpsc};
 use std::time::Duration;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_SEMIBOLD, FillRect, HGDIOBJ, InvalidateRect,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_LEFT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_SWISS, FW_SEMIBOLD, FillRect,
+    GetStockObject, HGDIOBJ, InvalidateRect, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -32,7 +33,40 @@ use windows::core::w;
 
 const WDA_EXCLUDEFROMCAPTURE_VAL: u32 = 0x0000_0011;
 const TRANSPARENT_COLOR_KEY: COLORREF = COLORREF(0x0001_0203);
-const BORDER_THICKNESS: i32 = 4;
+const BASE_BORDER_THICKNESS_96DPI: f64 = 5.0;
+const BASE_BANNER_WIDTH_96DPI: f64 = 560.0;
+const BASE_BANNER_HEIGHT_96DPI: f64 = 52.0;
+const BASE_BANNER_TOP_MARGIN_96DPI: f64 = 16.0;
+const BASE_BANNER_FONT_PX_96DPI: f64 = 20.0;
+const BANNER_BG_COLOR: COLORREF = COLORREF(0x0024_1B16); // #161B24 deep slate
+
+fn dpi_scale_for_hwnd(hwnd: HWND) -> f64 {
+    let dpi = unsafe {
+        let win_dpi = if !hwnd.is_invalid() {
+            GetDpiForWindow(hwnd)
+        } else {
+            0
+        };
+        if win_dpi > 0 {
+            win_dpi
+        } else {
+            let sys_dpi = GetDpiForSystem();
+            if sys_dpi > 0 { sys_dpi } else { 96 }
+        }
+    };
+    (dpi as f64 / 96.0).clamp(1.0, 3.0)
+}
+
+fn system_dpi_scale() -> f64 {
+    let dpi = unsafe { GetDpiForSystem() };
+    let eff = if dpi > 0 { dpi } else { 96 };
+    (eff as f64 / 96.0).clamp(1.0, 3.0)
+}
+
+#[inline]
+fn scale_px(base_96dpi: f64, scale: f64) -> i32 {
+    (base_96dpi * scale).round().max(1.0) as i32
+}
 
 const WM_APP_SET_STATE: u32 = WM_APP + 1;
 const TIMER_EMERGENCY_TOAST_HIDE: usize = 1;
@@ -293,11 +327,43 @@ pub fn ensure_overlay_initialized() {
 fn state_accent_colorref(state: OverlayVisualState) -> COLORREF {
     // Win32 COLORREF is 0x00BBGGRR
     match state {
-        OverlayVisualState::BackgroundActive => COLORREF(0x00D8_B400), // #00B4D8
-        OverlayVisualState::ForegroundTakeover => COLORREF(0x0022_57FF), // #FF5722
-        OverlayVisualState::EmergencyStopped => COLORREF(0x002F_2FD3), // #D32F2F
+        OverlayVisualState::BackgroundActive => COLORREF(0x00D8_B400), // #00B4D8 cyan-blue
+        OverlayVisualState::ForegroundTakeover => COLORREF(0x0000_98FF), // #FF9800 amber-orange
+        OverlayVisualState::EmergencyStopped => COLORREF(0x0044_44EF), // #EF4444 crimson red
         OverlayVisualState::Idle => COLORREF(0x0000_0000),
     }
+}
+
+/// Interactive preview helper used by `--preview-overlay`: displays BackgroundActive (blue),
+/// ForegroundTakeover (amber-orange), and EmergencyStopped (red) in sequence on the live desktop.
+/// Pressing Esc exits early.
+pub fn preview_overlay_demo(secs_per_state: u64) {
+    ensure_overlay_initialized();
+    let per_state_ms = secs_per_state.clamp(1, 15) * 1000;
+    let stages = [
+        (OverlayVisualState::BackgroundActive, per_state_ms),
+        (OverlayVisualState::ForegroundTakeover, per_state_ms),
+        (
+            OverlayVisualState::EmergencyStopped,
+            per_state_ms.min(EMERGENCY_TOAST_DURATION_MS as u64 + 250),
+        ),
+    ];
+
+    for (state, duration_ms) in stages {
+        set_overlay_state(state);
+        let steps = (duration_ms / 50).max(1);
+        for _ in 0..steps {
+            let esc_down = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 } & 0x8000) != 0;
+            if esc_down {
+                set_overlay_state(OverlayVisualState::Idle);
+                std::thread::sleep(Duration::from_millis(80));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    set_overlay_state(OverlayVisualState::Idle);
+    std::thread::sleep(Duration::from_millis(80));
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -339,27 +405,29 @@ unsafe extern "system" fn overlay_border_wndproc(
 
                 let state = current_overlay_state();
                 if state != OverlayVisualState::Idle {
+                    let scale = dpi_scale_for_hwnd(hwnd);
+                    let border_px = scale_px(BASE_BORDER_THICKNESS_96DPI, scale).max(4);
                     let accent = CreateSolidBrush(state_accent_colorref(state));
                     let top = RECT {
                         left: 0,
                         top: 0,
                         right: rc.right,
-                        bottom: BORDER_THICKNESS.min(rc.bottom),
+                        bottom: border_px.min(rc.bottom),
                     };
                     let bottom = RECT {
                         left: 0,
-                        top: (rc.bottom - BORDER_THICKNESS).max(0),
+                        top: (rc.bottom - border_px).max(0),
                         right: rc.right,
                         bottom: rc.bottom,
                     };
                     let left = RECT {
                         left: 0,
                         top: 0,
-                        right: BORDER_THICKNESS.min(rc.right),
+                        right: border_px.min(rc.right),
                         bottom: rc.bottom,
                     };
                     let right = RECT {
-                        left: (rc.right - BORDER_THICKNESS).max(0),
+                        left: (rc.right - border_px).max(0),
                         top: 0,
                         right: rc.right,
                         bottom: rc.bottom,
@@ -392,25 +460,39 @@ unsafe extern "system" fn overlay_banner_wndproc(
             if !hdc.is_invalid() {
                 let mut rc = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-                let bg_brush = CreateSolidBrush(COLORREF(0x001F_1612));
-                let _ = FillRect(hdc, &rc, bg_brush);
-                let _ = DeleteObject(HGDIOBJ(bg_brush.0));
-
+                let scale = dpi_scale_for_hwnd(hwnd);
                 let state = current_overlay_state();
-                let accent = CreateSolidBrush(state_accent_colorref(state));
-                let bar = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 6.min(rc.right),
-                    bottom: rc.bottom,
-                };
-                let _ = FillRect(hdc, &bar, accent);
-                let _ = DeleteObject(HGDIOBJ(accent.0));
+                let accent_color = state_accent_colorref(state);
+
+                let bg_brush = CreateSolidBrush(BANNER_BG_COLOR);
+                let _ = FillRect(hdc, &rc, bg_brush);
+
+                // Crisp capsule outline in the current state's accent color.
+                let pen_width = scale_px(2.5, scale).max(2);
+                let inset = (pen_width / 2).max(1);
+                let corner = (rc.bottom - rc.top).max(16);
+                let border_pen = CreatePen(PS_SOLID, pen_width, accent_color);
+                let old_pen = SelectObject(hdc, HGDIOBJ(border_pen.0));
+                let old_brush = SelectObject(hdc, HGDIOBJ(bg_brush.0));
+                let _ = RoundRect(
+                    hdc,
+                    inset,
+                    inset,
+                    rc.right - inset,
+                    rc.bottom - inset,
+                    corner,
+                    corner,
+                );
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+                let _ = DeleteObject(HGDIOBJ(border_pen.0));
+                let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
                 let text = banner_text_for_state(state);
                 if !text.is_empty() {
+                    let font_px = scale_px(BASE_BANNER_FONT_PX_96DPI, scale);
                     let font = CreateFontW(
-                        17,
+                        -font_px,
                         0,
                         0,
                         0,
@@ -421,25 +503,58 @@ unsafe extern "system" fn overlay_banner_wndproc(
                         DEFAULT_CHARSET,
                         OUT_DEFAULT_PRECIS,
                         CLIP_DEFAULT_PRECIS,
-                        DEFAULT_QUALITY,
+                        CLEARTYPE_QUALITY,
                         (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                        w!("Segoe UI"),
+                        w!("Microsoft YaHei UI"),
                     );
                     let old_font = SelectObject(hdc, HGDIOBJ(font.0));
                     let _ = SetBkMode(hdc, TRANSPARENT);
                     let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+
+                    let mut wide: Vec<u16> = text.encode_utf16().collect();
+                    let mut calc_rc = RECT::default();
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut wide,
+                        &mut calc_rc,
+                        DT_CALCRECT | DT_LEFT | DT_SINGLELINE,
+                    );
+                    let text_w = (calc_rc.right - calc_rc.left).max(0);
+                    let dot_diam = scale_px(13.0, scale);
+                    let dot_gap = scale_px(13.0, scale);
+                    let min_margin = scale_px(22.0, scale);
+                    let group_w = dot_diam + dot_gap + text_w;
+                    let pill_w = (rc.right - rc.left).max(1);
+                    let group_left = ((pill_w - group_w) / 2).max(min_margin);
+                    let dot_top = ((rc.bottom - rc.top) - dot_diam) / 2;
+
+                    // Status indicator dot centered vertically alongside the label.
+                    let accent_brush = CreateSolidBrush(accent_color);
+                    let null_pen = GetStockObject(NULL_PEN);
+                    let old_dot_pen = SelectObject(hdc, null_pen);
+                    let old_dot_brush = SelectObject(hdc, HGDIOBJ(accent_brush.0));
+                    let _ = Ellipse(
+                        hdc,
+                        group_left,
+                        dot_top,
+                        group_left + dot_diam + 1,
+                        dot_top + dot_diam + 1,
+                    );
+                    let _ = SelectObject(hdc, old_dot_brush);
+                    let _ = SelectObject(hdc, old_dot_pen);
+                    let _ = DeleteObject(HGDIOBJ(accent_brush.0));
+
                     let mut text_rc = RECT {
-                        left: 10,
+                        left: group_left + dot_diam + dot_gap,
                         top: 0,
-                        right: rc.right - 8,
+                        right: rc.right - min_margin,
                         bottom: rc.bottom,
                     };
-                    let mut wide: Vec<u16> = text.encode_utf16().collect();
                     let _ = DrawTextW(
                         hdc,
                         &mut wide,
                         &mut text_rc,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
                     let _ = SelectObject(hdc, old_font);
                     let _ = DeleteObject(HGDIOBJ(font.0));
@@ -497,10 +612,12 @@ fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
         )
         .ok()?;
 
-        let banner_w = 420.min(sw - 32);
-        let banner_h = 34;
+        let scale = system_dpi_scale();
+        let banner_w =
+            scale_px(BASE_BANNER_WIDTH_96DPI, scale).min((sw - scale_px(48.0, scale)).max(320));
+        let banner_h = scale_px(BASE_BANNER_HEIGHT_96DPI, scale);
         let banner_x = (sw - banner_w) / 2;
-        let banner_y = 12;
+        let banner_y = scale_px(BASE_BANNER_TOP_MARGIN_96DPI, scale);
 
         let banner_hwnd = CreateWindowExW(
             ex_style,
@@ -526,11 +643,11 @@ fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
         let _ = SetLayeredWindowAttributes(
             border_hwnd,
             TRANSPARENT_COLOR_KEY,
-            230,
+            235,
             LWA_COLORKEY | LWA_ALPHA,
         );
-        let _ = SetLayeredWindowAttributes(banner_hwnd, COLORREF(0), 235, LWA_ALPHA);
-        let rgn = CreateRoundRectRgn(0, 0, banner_w + 1, banner_h + 1, 14, 14);
+        let _ = SetLayeredWindowAttributes(banner_hwnd, COLORREF(0), 242, LWA_ALPHA);
+        let rgn = CreateRoundRectRgn(0, 0, banner_w + 1, banner_h + 1, banner_h, banner_h);
         if !rgn.is_invalid() {
             // SetWindowRgn takes ownership of rgn on non-zero return.
             if SetWindowRgn(banner_hwnd, Some(rgn), false) == 0 {

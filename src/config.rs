@@ -10,7 +10,9 @@ pub const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const TARGET_DESKTOP_NAME: &str = "WinSta0\\Default";
 
 pub const MAX_ORPHANED_WORKERS_PER_KIND: usize = 1;
+pub const MAX_ORPHANED_UIA_READ_WORKERS: usize = 3;
 pub const WORKER_OP_TIMEOUT_MS: u64 = 5_000;
+pub const UIA_TRANSACTION_TIMEOUT_MS: u32 = 3_000;
 pub const CAPABILITIES_OCR_PROBE_TIMEOUT_MS: u64 = 300;
 
 pub const MAX_IMAGE_MEMORY_BYTES: usize = 512 * 1024 * 1024;

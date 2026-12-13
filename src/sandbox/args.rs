@@ -152,6 +152,14 @@ impl<'a> ArgExtractor<'a> {
             .transpose()
     }
 
+    /// Accepts either a string (e.g. `"alt"` or `"ctrl+shift"`) or a list/tuple of strings
+    /// (e.g. `["alt"]` or `["ctrl", "shift"]`), joining non-empty parts with `"+"`.
+    pub fn opt_str_or_str_list(&mut self, name: &str) -> AppResult<Option<String>> {
+        let (val, _) = self.opt_non_none(name, ParamType::Str)?;
+        val.map(|v| extract_str_or_str_list(v, name).map_err(|e| self.with_sig(e)))
+            .transpose()
+    }
+
     pub fn default_str(&mut self, name: &str) -> AppResult<String> {
         let (val, param) = self.opt_non_none(name, ParamType::Str)?;
         match val {
@@ -359,6 +367,32 @@ fn extract_str(obj: &SandboxValue, name: &str) -> AppResult<String> {
     obj.as_str().map(str::to_owned).ok_or_else(|| {
         AppError::invalid_arg(format!("'{name}' must be a str, got {}", obj.type_name()))
     })
+}
+
+fn extract_str_or_str_list(obj: &SandboxValue, name: &str) -> AppResult<String> {
+    if let Some(s) = obj.as_str() {
+        return Ok(s.to_owned());
+    }
+    if let Some(items) = obj.items() {
+        let mut parts = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let s = item.as_str().ok_or_else(|| {
+                AppError::invalid_arg(format!(
+                    "'{name}[{idx}]' must be a str, got {}",
+                    item.type_name()
+                ))
+            })?;
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+        return Ok(parts.join("+"));
+    }
+    Err(AppError::invalid_arg(format!(
+        "'{name}' must be a str or list of str, got {}",
+        obj.type_name()
+    )))
 }
 
 fn extract_bool(obj: &SandboxValue, name: &str) -> AppResult<bool> {
@@ -667,5 +701,56 @@ mod tests {
         let ext_bad = ArgExtractor::new(&TEST_SPEC, &bad_args).unwrap();
         let err = ext_bad.finish().unwrap_err();
         assert!(err.message.contains("pilot_fn(second_first, max_dim=640)"));
+    }
+
+    #[test]
+    fn opt_str_or_str_list_accepts_str_and_list() {
+        let spec = crate::sandbox::registry::find_spec(HostFunction::WinDrag);
+
+        let args_str = SandboxCallArgs::from_pos_kw(
+            Vec::new(),
+            vec![("modifiers".to_string(), SandboxValue::string("ctrl+alt"))],
+        );
+        let mut ext = ArgExtractor::new(spec, &args_str).unwrap();
+        assert_eq!(
+            ext.opt_str_or_str_list("modifiers").unwrap().as_deref(),
+            Some("ctrl+alt")
+        );
+
+        let args_list = SandboxCallArgs::from_pos_kw(
+            Vec::new(),
+            vec![(
+                "modifiers".to_string(),
+                SandboxValue::List(vec![
+                    SandboxValue::string("ctrl"),
+                    SandboxValue::string("shift"),
+                ]),
+            )],
+        );
+        let mut ext = ArgExtractor::new(spec, &args_list).unwrap();
+        assert_eq!(
+            ext.opt_str_or_str_list("modifiers").unwrap().as_deref(),
+            Some("ctrl+shift")
+        );
+
+        let args_empty = SandboxCallArgs::from_pos_kw(
+            Vec::new(),
+            vec![("modifiers".to_string(), SandboxValue::List(Vec::new()))],
+        );
+        let mut ext = ArgExtractor::new(spec, &args_empty).unwrap();
+        assert_eq!(
+            ext.opt_str_or_str_list("modifiers").unwrap().as_deref(),
+            Some("")
+        );
+
+        let args_bad = SandboxCallArgs::from_pos_kw(
+            Vec::new(),
+            vec![(
+                "modifiers".to_string(),
+                SandboxValue::List(vec![SandboxValue::int(1)]),
+            )],
+        );
+        let mut ext = ArgExtractor::new(spec, &args_bad).unwrap();
+        assert!(ext.opt_str_or_str_list("modifiers").is_err());
     }
 }

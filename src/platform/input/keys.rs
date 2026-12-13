@@ -14,11 +14,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 const MK_LBUTTON_FLAG: usize = 0x0001;
 const MK_RBUTTON_FLAG: usize = 0x0002;
+const MK_SHIFT_FLAG: usize = 0x0004;
+const MK_CONTROL_FLAG: usize = 0x0008;
 const MK_MBUTTON_FLAG: usize = 0x0010;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,11 +251,61 @@ pub fn parse_key_chord(keys: &str) -> AppResult<ParsedKeyChord> {
     Ok(ParsedKeyChord { modifiers, key })
 }
 
+pub fn parse_modifier_keys(raw: &str) -> AppResult<Vec<VIRTUAL_KEY>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut mods = Vec::new();
+    for part in trimmed.split(['+', ',']) {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(AppError::invalid_arg(format!(
+                "Malformed modifier list '{raw}'"
+            )));
+        }
+        let vk = parse_single_vk(token)?;
+        if !is_modifier_vk(vk) {
+            return Err(AppError::invalid_arg(format!(
+                "Invalid modifier key '{token}'; expected ctrl, shift, alt, or win"
+            )));
+        }
+        if !mods.contains(&vk) {
+            mods.push(vk);
+        }
+    }
+    Ok(mods)
+}
+
+pub(crate) fn mk_modifier_flags(mods: &[VIRTUAL_KEY]) -> usize {
+    let mut flags = 0usize;
+    for &vk in mods {
+        if matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) {
+            flags |= MK_CONTROL_FLAG;
+        } else if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
+            flags |= MK_SHIFT_FLAG;
+        }
+    }
+    flags
+}
+
+pub(crate) fn is_alt_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(vk, VK_MENU | VK_LMENU | VK_RMENU)
+}
+
 pub(crate) fn button_msgs(btn: MouseButton) -> (u32, u32, usize) {
     match btn {
         MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON_FLAG),
         MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON_FLAG),
         MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON_FLAG),
+    }
+}
+
+pub(crate) fn button_dblclk_msg(btn: MouseButton) -> u32 {
+    match btn {
+        MouseButton::Left => WM_LBUTTONDBLCLK,
+        MouseButton::Right => WM_RBUTTONDBLCLK,
+        MouseButton::Middle => WM_MBUTTONDBLCLK,
     }
 }
 
@@ -353,5 +406,21 @@ mod tests {
         assert!(parse_key_chord("").is_err());
         assert!(parse_key_chord("Ctrl+").is_err());
         assert!(parse_key_chord("A+B").is_err());
+    }
+
+    #[test]
+    fn modifier_key_list_parsing_deduplicates_and_rejects_non_modifiers() {
+        assert!(parse_modifier_keys("").unwrap().is_empty());
+        assert_eq!(parse_modifier_keys("alt").unwrap(), vec![VK_MENU]);
+        assert_eq!(
+            parse_modifier_keys("Ctrl+Shift+ctrl").unwrap(),
+            vec![VK_CONTROL, VK_SHIFT]
+        );
+        assert_eq!(
+            mk_modifier_flags(&[VK_CONTROL, VK_SHIFT, VK_MENU]),
+            MK_CONTROL_FLAG | MK_SHIFT_FLAG
+        );
+        assert!(parse_modifier_keys("alt+x").is_err());
+        assert!(parse_modifier_keys("ctrl+").is_err());
     }
 }

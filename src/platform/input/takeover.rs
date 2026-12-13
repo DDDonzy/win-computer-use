@@ -7,7 +7,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, INPUT, SendInput, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+    GetWindowThreadProcessId, HWND_TOP, IsWindow, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, SwitchToThisWindow,
 };
 
 static EMERGENCY_STOP: AtomicBool = AtomicBool::new(false);
@@ -174,54 +176,97 @@ pub fn dispatch_send_input(inputs: &[INPUT]) -> Result<usize, SendInputFailure> 
     Ok(sent)
 }
 
-pub(crate) fn attach_and_focus_window(target: HWND) -> AppResult<()> {
+/// Best-effort Win32 foreground focus acquisition hardened against `ForegroundLockTimeout`
+/// and transient focus transitions without synthesizing real keyboard keys (e.g. `VK_MENU`).
+pub(crate) fn try_focus_window_hardened(target: HWND) -> bool {
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg == target {
-            return Ok(());
+        if GetForegroundWindow() == target {
+            return true;
         }
         let _ = SetForegroundWindow(target);
         if GetForegroundWindow() == target {
-            return Ok(());
+            return true;
         }
 
         let curr_tid = GetCurrentThreadId();
-        let fg_tid = if !fg.is_invalid() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let target_tid = GetWindowThreadProcessId(target, None);
+        let mut target_pid: u32 = 0;
+        let target_tid = GetWindowThreadProcessId(target, Some(&mut target_pid));
 
-        let attached_fg = if fg_tid != 0 && fg_tid != curr_tid {
-            AttachThreadInput(curr_tid, fg_tid, true).as_bool()
-        } else {
-            false
-        };
-        let attached_target = if target_tid != 0 && target_tid != curr_tid && target_tid != fg_tid {
-            AttachThreadInput(curr_tid, target_tid, true).as_bool()
-        } else {
-            false
-        };
+        let wait_budgets_ms = [15u64, 25u64, 35u64];
+        for (attempt, &budget_ms) in wait_budgets_ms.iter().enumerate() {
+            let fg = GetForegroundWindow();
+            if fg == target {
+                return true;
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if target_pid != 0 {
+                let _ = AllowSetForegroundWindow(target_pid);
+            }
 
-        let _ = BringWindowToTop(target);
-        let _ = SetForegroundWindow(target);
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
 
-        if attached_target {
-            let _ = AttachThreadInput(curr_tid, target_tid, false);
-        }
-        if attached_fg {
-            let _ = AttachThreadInput(curr_tid, fg_tid, false);
-        }
+            let attached_fg = if fg_tid != 0 && fg_tid != curr_tid {
+                AttachThreadInput(curr_tid, fg_tid, true).as_bool()
+            } else {
+                false
+            };
+            let attached_target =
+                if target_tid != 0 && target_tid != curr_tid && target_tid != fg_tid {
+                    AttachThreadInput(curr_tid, target_tid, true).as_bool()
+                } else {
+                    false
+                };
 
-        if GetForegroundWindow() == target {
-            return Ok(());
+            let _ = BringWindowToTop(target);
+            let _ = SetWindowPos(
+                target,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(target);
+
+            if attached_target {
+                let _ = AttachThreadInput(curr_tid, target_tid, false);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(curr_tid, fg_tid, false);
+            }
+
+            if GetForegroundWindow() == target {
+                return true;
+            }
+
+            if attempt >= 1 {
+                SwitchToThisWindow(target, true);
+                let _ = SetForegroundWindow(target);
+            }
+
+            let deadline = Instant::now() + Duration::from_millis(budget_ms);
+            while Instant::now() < deadline {
+                if GetForegroundWindow() == target {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if GetForegroundWindow() == target {
+                return true;
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
-        let _ = SetForegroundWindow(target);
-        if GetForegroundWindow() == target {
-            return Ok(());
-        }
+    }
+    false
+}
+
+pub(crate) fn attach_and_focus_window(target: HWND) -> AppResult<()> {
+    if try_focus_window_hardened(target) {
+        return Ok(());
     }
     Err(AppError::guardrail(
         "foreground_lock_failed",

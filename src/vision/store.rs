@@ -13,10 +13,19 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Foundation::{PropertyType, PropertyValue};
+use windows::Graphics::Imaging::{
+    BitmapEncoder, BitmapPixelFormat, BitmapPropertySet, BitmapTypedValue, SoftwareBitmap,
+};
+use windows::Storage::Streams::{Buffer, InMemoryRandomAccessStream, InputStreamOptions};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::WinRT::{IBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize};
+use windows::core::{HSTRING, Interface};
+
+const PREVIEW_JPEG_QUALITY: f32 = 0.85;
 
 const FILE_ATTRIBUTE_REPARSE_POINT_FLAG: u32 = 0x0400;
 const STILL_ACTIVE_CODE: u32 = 259;
@@ -544,7 +553,7 @@ impl ViewRegistry {
         base64_png: Option<String>,
     ) -> AppResult<PreviewInfo> {
         self.register_preview_internal(
-            img, roi_x, roi_y, src_w, src_h, out_w, out_h, path, summary, base64_png, None,
+            img, roi_x, roi_y, src_w, src_h, out_w, out_h, path, summary, base64_png, None, None,
         )
     }
 
@@ -562,13 +571,54 @@ impl ViewRegistry {
         summary: String,
         png_bytes: Vec<u8>,
     ) -> AppResult<PreviewInfo> {
+        self.register_preview_with_image_bytes(
+            img,
+            roi_x,
+            roi_y,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            path,
+            summary,
+            "image/png".to_string(),
+            png_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_preview_with_image_bytes(
+        &mut self,
+        img: &StoredImage,
+        roi_x: u32,
+        roi_y: u32,
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+        path: String,
+        summary: String,
+        mime_type: String,
+        image_bytes: Vec<u8>,
+    ) -> AppResult<PreviewInfo> {
         let cached = if self.pending_previews.len() < MAX_INLINE_IMAGES {
-            Some(png_bytes)
+            Some(image_bytes)
         } else {
             None
         };
         self.register_preview_internal(
-            img, roi_x, roi_y, src_w, src_h, out_w, out_h, path, summary, None, cached,
+            img,
+            roi_x,
+            roi_y,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            path,
+            summary,
+            None,
+            Some(mime_type),
+            cached,
         )
     }
 
@@ -585,6 +635,7 @@ impl ViewRegistry {
         path: String,
         summary: String,
         base64_png: Option<String>,
+        mime_type: Option<String>,
         png_bytes: Option<Vec<u8>>,
     ) -> AppResult<PreviewInfo> {
         if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
@@ -642,6 +693,7 @@ impl ViewRegistry {
             scale_y: out_h as f64 / src_h as f64,
             summary,
             base64_png,
+            mime_type,
             inlined,
             inline_omitted_reason: None,
             method: img.source.method.clone(),
@@ -714,6 +766,74 @@ impl ViewRegistry {
         }
         self.view_to_physical(view_id, px, py)
     }
+
+    /// Inverse-maps an optional preview-space rectangle `[x, y, w, h]` back to window-local
+    /// physical pixels. When `region` is `None`, returns the view's entire source rect.
+    pub fn view_rect_to_physical(
+        &self,
+        view_id: &str,
+        expected_hwnd: Option<isize>,
+        region: Option<Rect>,
+    ) -> AppResult<Rect> {
+        let view = self.get(view_id)?;
+        if let Some(hwnd) = expected_hwnd
+            && view.hwnd != hwnd
+        {
+            return Err(AppError::guardrail(
+                "view_hwnd_mismatch",
+                format!(
+                    "Preview view '{view_id}' belongs to hwnd {}, not {}",
+                    format_hwnd(view.hwnd),
+                    format_hwnd(hwnd)
+                ),
+            ));
+        }
+        if view.src_w == 0 || view.src_h == 0 || view.out_w == 0 || view.out_h == 0 {
+            return Err(AppError::internal("Preview view has zero dimensions"));
+        }
+        let Some(r) = region else {
+            return Ok(Rect::new(
+                view.src_win_x,
+                view.src_win_y,
+                view.src_w,
+                view.src_h,
+            ));
+        };
+        if r.w == 0 || r.h == 0 {
+            return Err(AppError::invalid_arg(
+                "region width and height must be positive",
+            ));
+        }
+
+        let src_min_x = view.src_win_x;
+        let src_min_y = view.src_win_y;
+        let src_max_x = view.src_win_x.saturating_add(view.src_w as i32);
+        let src_max_y = view.src_win_y.saturating_add(view.src_h as i32);
+
+        let (x1, y1, x2, y2) = if view.out_w == view.src_w && view.out_h == view.src_h {
+            (
+                src_min_x.saturating_add(r.x),
+                src_min_y.saturating_add(r.y),
+                src_min_x.saturating_add(r.right()),
+                src_min_y.saturating_add(r.bottom()),
+            )
+        } else {
+            let sx = (view.src_w as f64) / (view.out_w as f64);
+            let sy = (view.src_h as f64) / (view.out_h as f64);
+            (
+                src_min_x.saturating_add(((r.x as f64) * sx).floor() as i32),
+                src_min_y.saturating_add(((r.y as f64) * sy).floor() as i32),
+                src_min_x.saturating_add(((r.right() as f64) * sx).ceil() as i32),
+                src_min_y.saturating_add(((r.bottom() as f64) * sy).ceil() as i32),
+            )
+        };
+
+        let cx1 = x1.clamp(src_min_x, src_max_x.saturating_sub(1));
+        let cy1 = y1.clamp(src_min_y, src_max_y.saturating_sub(1));
+        let cx2 = x2.clamp(cx1.saturating_add(1), src_max_x);
+        let cy2 = y2.clamp(cy1.saturating_add(1), src_max_y);
+        Ok(Rect::new(cx1, cy1, (cx2 - cx1) as u32, (cy2 - cy1) as u32))
+    }
 }
 
 /// Crops an existing stored image and registers the cropped region as a new `StoredImage`,
@@ -785,6 +905,80 @@ pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> AppResult<Vec<u8
             .map_err(|e| AppError::internal(format!("PNG write error: {e}")))?;
     }
     Ok(out)
+}
+
+/// Encodes raw top-down RGBA8 bytes into a compact JPEG byte buffer using Windows native
+/// WinRT `BitmapEncoder` (no external codec dependency).
+pub fn encode_rgba_jpeg(rgba: &[u8], width: u32, height: u32, quality: f32) -> AppResult<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(AppError::invalid_arg("Cannot encode zero-sized JPEG"));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| AppError::invalid_arg("JPEG dimensions overflow"))?;
+    if rgba.len() != expected {
+        return Err(AppError::invalid_arg(format!(
+            "RGBA buffer length {} does not match {}x{}x4 ({expected})",
+            rgba.len(),
+            width,
+            height
+        )));
+    }
+
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    let byte_len = u32::try_from(rgba.len())
+        .map_err(|_| AppError::invalid_arg("JPEG image buffer exceeds u32 byte limit"))?;
+    let in_buf = Buffer::Create(byte_len)?;
+    in_buf.SetLength(byte_len)?;
+    let in_access: IBufferByteAccess = in_buf.cast()?;
+    unsafe {
+        let dst = in_access.Buffer()?;
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
+    }
+
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &in_buf,
+        BitmapPixelFormat::Rgba8,
+        width as i32,
+        height as i32,
+    )?;
+
+    let stream = InMemoryRandomAccessStream::new()?;
+    let encoder_id = BitmapEncoder::JpegEncoderId()?;
+    let props = BitmapPropertySet::new()?;
+    let q = quality.clamp(0.1, 1.0);
+    if let Ok(pv) = PropertyValue::CreateSingle(q)
+        && let Ok(typed) = BitmapTypedValue::Create(&pv, PropertyType::Single)
+    {
+        let _ = props.Insert(&HSTRING::from("ImageQuality"), &typed);
+    }
+
+    let encoder = BitmapEncoder::CreateWithEncodingOptionsAsync(encoder_id, &stream, &props)?
+        .join()
+        .or_else(|_| BitmapEncoder::CreateAsync(encoder_id, &stream)?.join())?;
+    encoder.SetSoftwareBitmap(&bitmap)?;
+    encoder.FlushAsync()?.join()?;
+
+    let out_size = stream.Size()?;
+    let out_len = u32::try_from(out_size)
+        .map_err(|_| AppError::internal("Encoded JPEG stream exceeds u32 size"))?;
+    stream.Seek(0)?;
+    let out_buf = Buffer::Create(out_len)?;
+    let read_buf = stream
+        .ReadAsync(&out_buf, out_len, InputStreamOptions::None)?
+        .join()?;
+    let actual_len = read_buf.Length()? as usize;
+    let out_access: IBufferByteAccess = read_buf.cast()?;
+    let mut bytes = vec![0u8; actual_len];
+    unsafe {
+        let src = out_access.Buffer()?;
+        std::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), actual_len);
+    }
+    Ok(bytes)
 }
 
 /// Writes raw top-down RGBA8 bytes to a PNG file on disk, creating parent directories if needed.
@@ -1011,6 +1205,28 @@ pub fn img_for_ai_with_options(
         (rw, rh, roi_rgba)
     };
 
+    let want_png = path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".png"));
+
+    let (encoded_bytes, mime_type, default_ext) = if want_png {
+        (
+            encode_rgba_png(&out_rgba, out_w, out_h)?,
+            "image/png".to_string(),
+            "png",
+        )
+    } else {
+        match encode_rgba_jpeg(&out_rgba, out_w, out_h, PREVIEW_JPEG_QUALITY) {
+            Ok(jpg_bytes) if !jpg_bytes.is_empty() => (jpg_bytes, "image/jpeg".to_string(), "jpg"),
+            _ => (
+                encode_rgba_png(&out_rgba, out_w, out_h)?,
+                "image/png".to_string(),
+                "png",
+            ),
+        }
+    };
+
     let (out_path, create_new) = match path {
         Some(p) if !p.trim().is_empty() => {
             let roots = allowed_roots.unwrap_or(&[]);
@@ -1021,23 +1237,22 @@ pub fn img_for_ai_with_options(
             let auto_path = match default_dir {
                 Some(dir) => {
                     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-                    dir.join(format!("preview_{seq}.png"))
+                    dir.join(format!("preview_{seq}.{default_ext}"))
                 }
-                None => next_temp_png_path("preview"),
+                None => {
+                    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    temp_image_dir().join(format!("preview_{seq}.{default_ext}"))
+                }
             };
             (auto_path, true)
         }
     };
 
-    // Single-encode PNG: encode once, write to disk, and cache payload for inline base64.
-    let png_bytes = encode_rgba_png(&out_rgba, out_w, out_h)?;
-    let _bytes = write_png_bytes_file(&out_path, &png_bytes, create_new)?;
+    let _bytes = write_png_bytes_file(&out_path, &encoded_bytes, create_new)?;
 
-    let summary_text = summary
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("{} {}x{} preview ({}x{} src)", img.id, out_w, out_h, rw, rh));
+    let summary_text = summary.map(str::to_owned).unwrap_or_default();
 
-    views.register_preview_with_png_bytes(
+    views.register_preview_with_image_bytes(
         img,
         rx,
         ry,
@@ -1047,7 +1262,8 @@ pub fn img_for_ai_with_options(
         out_h,
         out_path.to_string_lossy().into_owned(),
         summary_text,
-        png_bytes,
+        mime_type,
+        encoded_bytes,
     )
 }
 
@@ -1221,5 +1437,119 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(views.take_pending_previews().is_empty());
         let _ = fs::remove_file(&preview_path);
+    }
+
+    #[test]
+    fn preview_defaults_to_compact_jpeg_and_honors_explicit_png_path() {
+        let mut store = ImageRegistry::new();
+        let mut views = ViewRegistry::new();
+
+        // Gradient image so JPEG compression ratio is meaningful.
+        let (w, h) = (320u32, 240u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.push((x * 255 / w) as u8);
+                rgba.push((y * 255 / h) as u8);
+                rgba.push(((x + y) * 127 / (w + h)) as u8);
+                rgba.push(255);
+            }
+        }
+        let s = store
+            .insert(NewImageParams {
+                width: w,
+                height: h,
+                rgba,
+                hwnd: 0x1234,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let jpg_preview = img_for_ai(&store, &mut views, &s.img_id, None, 320, None, None).unwrap();
+        assert_eq!(jpg_preview.mime_type.as_deref(), Some("image/jpeg"));
+        assert!(jpg_preview.path.ends_with(".jpg"));
+        let jpg_bytes = fs::read(&jpg_preview.path).unwrap();
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let png_path = std::env::temp_dir().join("win-computer-use-test-explicit-png.png");
+        let png_preview = img_for_ai(
+            &store,
+            &mut views,
+            &s.img_id,
+            None,
+            320,
+            Some(png_path.to_str().unwrap()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(png_preview.mime_type.as_deref(), Some("image/png"));
+        let png_bytes = fs::read(&png_preview.path).unwrap();
+        assert!(png_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
+        assert!(
+            jpg_bytes.len() < png_bytes.len(),
+            "Expected JPEG ({}) smaller than PNG ({})",
+            jpg_bytes.len(),
+            png_bytes.len()
+        );
+
+        let _ = fs::remove_file(&jpg_preview.path);
+        let _ = fs::remove_file(&png_path);
+    }
+
+    #[test]
+    fn view_rect_to_physical_inverse_maps_scaled_and_nested_crops() {
+        let mut store = ImageRegistry::new();
+        let mut views = ViewRegistry::new();
+        let s = store
+            .insert(NewImageParams {
+                width: 2000,
+                height: 1000,
+                rgba: vec![128; 2000 * 1000 * 4],
+                hwnd: 0x42,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Full window downscaled 2x: 2000x1000 -> 1000x500
+        let p1 = img_for_ai(&store, &mut views, &s.img_id, None, 1000, None, None).unwrap();
+        assert_eq!((p1.width, p1.height), (1000, 500));
+        assert!(p1.summary.is_empty());
+
+        // Full preview rect maps back to full physical window.
+        let full = views
+            .view_rect_to_physical(&p1.view_id, Some(0x42), Some(Rect::new(0, 0, 1000, 500)))
+            .unwrap();
+        assert_eq!(full, Rect::new(0, 0, 2000, 1000));
+
+        // Sub-rect in preview space maps 2x to physical space.
+        let sub = views
+            .view_rect_to_physical(&p1.view_id, Some(0x42), Some(Rect::new(500, 100, 250, 200)))
+            .unwrap();
+        assert_eq!(sub, Rect::new(1000, 200, 500, 400));
+
+        // Nested zoom: create p2 from `sub` at 1:1 (500x400 <= 960), then crop inside p2.
+        let p2 = img_for_ai(&store, &mut views, &s.img_id, Some(sub), 960, None, None).unwrap();
+        assert_eq!(p2.src_rect, [1000, 200, 500, 400]);
+
+        let nested = views
+            .view_rect_to_physical(&p2.view_id, Some(0x42), Some(Rect::new(50, 40, 100, 80)))
+            .unwrap();
+        assert_eq!(nested, Rect::new(1050, 240, 100, 80));
+
+        // region=None reuses p2's exact src_rect.
+        let reused = views
+            .view_rect_to_physical(&p2.view_id, Some(0x42), None)
+            .unwrap();
+        assert_eq!(reused, sub);
+
+        // HWND mismatch rejected.
+        assert!(
+            views
+                .view_rect_to_physical(&p2.view_id, Some(0x99), None)
+                .is_err()
+        );
+
+        let _ = fs::remove_file(&p1.path);
+        let _ = fs::remove_file(&p2.path);
     }
 }

@@ -218,23 +218,57 @@ pub(crate) fn format_exec_tool_response(
     if attach_images {
         for img in output.images.iter_mut().take(MAX_INLINE_IMAGES) {
             if let Some(b64) = img.base64_png.take() {
+                let mime = img.mime_type.take().unwrap_or_else(|| "image/png".into());
                 image_blocks.push(json!({
                     "type": "image",
-                    "mimeType": "image/png",
+                    "mimeType": mime,
                     "data": b64
                 }));
+            } else {
+                img.mime_type = None;
             }
         }
         for img in output.images.iter_mut().skip(MAX_INLINE_IMAGES) {
             img.base64_png = None;
+            img.mime_type = None;
         }
     } else {
         for img in &mut output.images {
             img.base64_png = None;
+            img.mime_type = None;
         }
     }
 
-    let text = serde_json::to_string(&output).unwrap_or_else(|_| "{}".into());
+    if output.ok
+        && output
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.cleanup_errors.is_empty())
+    {
+        output.execution = None;
+    }
+
+    let text = match serde_json::to_value(&output) {
+        Ok(mut val) => {
+            if let Some(images) = val.get_mut("images").and_then(Value::as_array_mut) {
+                for item in images {
+                    if let Some(obj) = item.as_object_mut() {
+                        if obj.get("inlined") == Some(&Value::Bool(true)) {
+                            obj.remove("inlined");
+                        }
+                        if obj.get("trusted_for_background") == Some(&Value::Bool(true)) {
+                            obj.remove("trusted_for_background");
+                        }
+                        if obj.get("method").and_then(Value::as_str) == Some("print_window") {
+                            obj.remove("method");
+                        }
+                    }
+                }
+            }
+            serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
+        }
+        Err(_) => "{}".into(),
+    };
     let mut content = vec![json!({ "type": "text", "text": text })];
     content.extend(image_blocks);
 
@@ -607,5 +641,103 @@ mod tests {
         let err2 = read_next_message(&mut cursor2).unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
         assert!(err2.to_string().contains("Missing Content-Length"));
+    }
+
+    #[test]
+    fn format_exec_tool_response_slims_clean_success_and_preserves_anomalies() {
+        use crate::types::{ExecutionState, PreviewInfo, Telemetry};
+
+        let clean_out = ExecOutput {
+            ok: true,
+            result: Some(json!(42)),
+            stdout: String::new(),
+            images: vec![
+                PreviewInfo {
+                    view_id: "view_1".into(),
+                    img_id: "img_1".into(),
+                    path: "C:\\temp\\preview_1.jpg".into(),
+                    width: 960,
+                    height: 540,
+                    hwnd: "0x10".into(),
+                    src_rect: [0, 0, 1920, 1080],
+                    scale_x: 0.5,
+                    scale_y: 0.5,
+                    summary: String::new(),
+                    base64_png: Some("AAAA".into()),
+                    mime_type: Some("image/jpeg".into()),
+                    inlined: true,
+                    inline_omitted_reason: None,
+                    method: "print_window".into(),
+                    trusted_for_background: true,
+                },
+                PreviewInfo {
+                    view_id: "view_2".into(),
+                    img_id: "img_2".into(),
+                    path: "C:\\temp\\preview_2.jpg".into(),
+                    width: 400,
+                    height: 300,
+                    hwnd: "0x10".into(),
+                    src_rect: [0, 0, 400, 300],
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    summary: "fallback".into(),
+                    base64_png: None,
+                    mime_type: Some("image/jpeg".into()),
+                    inlined: false,
+                    inline_omitted_reason: Some("inline_limit_exceeded".into()),
+                    method: "screen_bitblt".into(),
+                    trusted_for_background: false,
+                },
+            ],
+            telemetry: Telemetry {
+                elapsed_ms: 12,
+                ..Default::default()
+            },
+            error: None,
+            execution: Some(ExecutionState::clean(Some(json!(1)))),
+        };
+
+        let resp = format_exec_tool_response(json!(1), true, clean_out);
+        let result = resp.result.unwrap();
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["mimeType"], "image/jpeg");
+
+        let body: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert!(body.get("execution").is_none());
+        let img0 = &body["images"][0];
+        assert!(img0.get("summary").is_none());
+        assert!(img0.get("mime_type").is_none());
+        assert!(img0.get("inlined").is_none());
+        assert!(img0.get("trusted_for_background").is_none());
+        assert!(img0.get("method").is_none());
+
+        let img1 = &body["images"][1];
+        assert_eq!(img1["summary"], "fallback");
+        assert!(img1.get("mime_type").is_none());
+        assert_eq!(img1["inlined"], false);
+        assert_eq!(img1["trusted_for_background"], false);
+        assert_eq!(img1["method"], "screen_bitblt");
+
+        // Error output keeps execution state intact.
+        let mut err_exec = ExecutionState::clean(Some(json!(2)));
+        err_exec.status = Some("user_aborted".into());
+        let err_out = ExecOutput {
+            ok: false,
+            result: None,
+            stdout: String::new(),
+            images: Vec::new(),
+            telemetry: Telemetry::default(),
+            error: None,
+            execution: Some(err_exec),
+        };
+        let err_resp = format_exec_tool_response(json!(2), false, err_out);
+        let err_body: Value = serde_json::from_str(
+            err_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_body["execution"]["status"], "user_aborted");
     }
 }

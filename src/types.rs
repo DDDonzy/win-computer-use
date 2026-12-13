@@ -229,6 +229,10 @@ pub struct WindowInfo {
     pub blocker_hwnd: Option<isize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_hwnd: Option<isize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +323,8 @@ pub struct PreviewInfo {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base64_png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
     pub inlined: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_omitted_reason: Option<String>,
@@ -394,7 +400,9 @@ pub struct UiaElement {
     pub ref_id: String,
     pub name: String,
     pub control_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub automation_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub class_name: String,
     pub rect: Rect,
     pub enabled: bool,
@@ -402,6 +410,7 @@ pub struct UiaElement {
     pub native_hwnd: isize,
     #[serde(default, skip_serializing_if = "is_zero_hwnd_hex")]
     pub native_hwnd_hex: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -416,6 +425,7 @@ pub struct ActionResult {
     pub hwnd: isize,
     pub hwnd_hex: String,
     pub takeover_used: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub takeover_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<i32>,
@@ -553,6 +563,7 @@ mod tests {
             scale_y: 0.5,
             summary: "test".into(),
             base64_png: None,
+            mime_type: None,
             inlined: false,
             inline_omitted_reason: Some("return_image_false".into()),
             method: "synthetic".into(),
@@ -560,5 +571,52 @@ mod tests {
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("base64_png").is_none());
+        assert!(v.get("mime_type").is_none());
+    }
+
+    #[test]
+    fn uia_element_and_action_result_skip_empty_noise_fields() {
+        let el = UiaElement {
+            ref_id: "42.1".into(),
+            name: "Save".into(),
+            control_type: "Button".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            rect: Rect::new(10, 20, 80, 24),
+            enabled: true,
+            native_hwnd: 0,
+            native_hwnd_hex: "0x0".into(),
+            patterns: Vec::new(),
+            value: None,
+            depth: 2,
+        };
+        let v = serde_json::to_value(&el).unwrap();
+        assert!(v.get("automation_id").is_none());
+        assert!(v.get("class_name").is_none());
+        assert!(v.get("patterns").is_none());
+        assert!(v.get("native_hwnd").is_none());
+        assert!(v.get("value").is_none());
+        let roundtrip: UiaElement = serde_json::from_value(v).unwrap();
+        assert_eq!(roundtrip.name, "Save");
+        assert!(roundtrip.automation_id.is_empty());
+        assert!(roundtrip.patterns.is_empty());
+
+        let act = ActionResult {
+            ok: true,
+            tier: 2,
+            method: "win32_bg_click".into(),
+            hwnd: 1,
+            hwnd_hex: "0x1".into(),
+            takeover_used: false,
+            takeover_ms: 0,
+            x: Some(10),
+            y: Some(20),
+            detail: None,
+            verified: None,
+            changed_pixels: None,
+        };
+        let av = serde_json::to_value(&act).unwrap();
+        assert_eq!(av["takeover_used"], serde_json::json!(false));
+        assert!(av.get("takeover_ms").is_none());
     }
 }

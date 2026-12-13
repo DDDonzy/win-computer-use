@@ -229,6 +229,55 @@ fn create_ocr_engine(lang: Option<&str>) -> AppResult<OcrEngine> {
     }
 }
 
+fn is_cjk_or_fullwidth(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF01..=0xFF60
+    )
+}
+
+/// Removes extraneous spaces that Windows WinRT OCR inserts between adjacent CJK/fullwidth
+/// characters while preserving spaces between Latin/ASCII words and line breaks.
+pub fn clean_ocr_cjk_spaces(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut last_non_space: Option<char> = None;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ' ' || c == '\t' {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                j += 1;
+            }
+            let next_non_space = chars.get(j).copied().filter(|&nc| nc != '\n' && nc != '\r');
+            let between_cjk = last_non_space.is_some_and(is_cjk_or_fullwidth)
+                && next_non_space.is_some_and(is_cjk_or_fullwidth);
+            if !between_cjk && last_non_space.is_some() && next_non_space.is_some() {
+                out.push(' ');
+            }
+            i = j;
+        } else {
+            out.push(c);
+            if c == '\n' || c == '\r' {
+                last_non_space = None;
+            } else {
+                last_non_space = Some(c);
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 fn recognize_on_mta(
     rgba: &[u8],
     width: u32,
@@ -271,7 +320,7 @@ fn recognize_on_mta(
 
     let async_op = engine.RecognizeAsync(&bitmap)?;
     let winrt_result = async_op.join()?;
-    let full_text = winrt_result.Text()?.to_string_lossy();
+    let full_text = clean_ocr_cjk_spaces(&winrt_result.Text()?.to_string_lossy());
 
     let winrt_lines = winrt_result.Lines()?;
     let line_count = winrt_lines.Size()?;
@@ -279,7 +328,7 @@ fn recognize_on_mta(
 
     for li in 0..line_count {
         let line = winrt_lines.GetAt(li)?;
-        let line_text = line.Text()?.to_string_lossy();
+        let line_text = clean_ocr_cjk_spaces(&line.Text()?.to_string_lossy());
         let winrt_words = line.Words()?;
         let word_count = winrt_words.Size()?;
         let mut words = Vec::with_capacity(word_count as usize);
@@ -723,5 +772,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.text, "fresh");
+    }
+
+    #[test]
+    fn clean_ocr_cjk_spaces_merges_cjk_gaps_and_preserves_ascii_words() {
+        assert_eq!(clean_ocr_cjk_spaces("保 存 场 景"), "保存场景");
+        assert_eq!(
+            clean_ocr_cjk_spaces("文 件  另 存 为 （ .ma ）"),
+            "文件另存为（ .ma ）"
+        );
+        assert_eq!(
+            clean_ocr_cjk_spaces("打 开 File Name 窗 口"),
+            "打开 File Name 窗口"
+        );
+        assert_eq!(clean_ocr_cjk_spaces("HELLO   RUST 2026"), "HELLO RUST 2026");
+        assert_eq!(clean_ocr_cjk_spaces("第 一 行\n第 二 行"), "第一行\n第二行");
     }
 }

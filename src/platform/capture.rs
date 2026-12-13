@@ -1,6 +1,7 @@
 use crate::config::{MAX_ORPHANED_WORKERS_PER_KIND, WORKER_OP_TIMEOUT_MS};
 use crate::error::{AppError, AppResult};
 use crate::platform::overlay::poll_esc_if_active;
+use crate::platform::wgc;
 use crate::platform::window::{OcclusionState, check_visual_occlusion, rect_from_win32};
 use crate::types::{CancelToken, CaptureInfo, CaptureSource, Rect, format_hwnd};
 use crate::vision::image::NewImageParams;
@@ -559,10 +560,10 @@ pub fn capture_window_params(
 
     if !matches!(
         method,
-        "auto" | "print_window" | "window_bitblt" | "bitblt" | "screen_bitblt"
+        "auto" | "print_window" | "wgc" | "window_bitblt" | "bitblt" | "screen_bitblt"
     ) {
         return Err(AppError::invalid_arg(format!(
-            "Unsupported capture method '{method}' (expected 'auto', 'print_window', 'window_bitblt', 'bitblt', or 'screen_bitblt')"
+            "Unsupported capture method '{method}' (expected 'auto', 'print_window', 'wgc', 'window_bitblt', 'bitblt', or 'screen_bitblt')"
         )));
     }
 
@@ -607,7 +608,15 @@ pub fn capture_window_params(
                         bgra: pw_buf,
                     }),
                     _ => {
-                        if let Ok(win_blt) = capture_window_bitblt(win_hwnd, win_w, win_h) {
+                        if let Ok(wgc_buf) = wgc::capture_wgc_window(win_hwnd, win_w, win_h)
+                            && !is_bgra_blank(&wgc_buf)
+                        {
+                            Ok(RawCaptureOutput {
+                                used_method: "wgc".to_string(),
+                                trusted_for_background: true,
+                                bgra: wgc_buf,
+                            })
+                        } else if let Ok(win_blt) = capture_window_bitblt(win_hwnd, win_w, win_h) {
                             Ok(RawCaptureOutput {
                                 used_method: "window_bitblt".to_string(),
                                 trusted_for_background: true,
@@ -623,6 +632,14 @@ pub fn capture_window_params(
                         }
                     }
                 }
+            }
+            "wgc" => {
+                let wgc_buf = wgc::capture_wgc_window(win_hwnd, win_w, win_h)?;
+                Ok(RawCaptureOutput {
+                    used_method: "wgc".to_string(),
+                    trusted_for_background: true,
+                    bgra: wgc_buf,
+                })
             }
             "print_window" => {
                 let (pw_buf, ok) = capture_print_window(win_hwnd, win_w, win_h)?;

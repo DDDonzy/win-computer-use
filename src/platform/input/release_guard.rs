@@ -1,5 +1,5 @@
 use crate::platform::input::keys::{
-    MouseButton, button_msgs, make_key_input, make_mouse_input, make_unicode_input,
+    MouseButton, button_msgs, is_alt_vk, make_key_input, make_mouse_input, make_unicode_input,
     sendinput_mouse_flags,
 };
 use crate::platform::input::takeover::{EscSuppressionGuard, dispatch_send_input};
@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK, MapVirtualKeyW, VIRTUAL_KEY,
     VK_ESCAPE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYUP};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYUP, WM_SYSKEYUP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldInputEntry {
@@ -77,10 +77,15 @@ fn default_release_entry(entry: &HeldInputEntry) -> Result<(), String> {
             if crate::platform::input::keys::is_extended_vk(vk_typed) {
                 lparam_bits |= 1 << 24;
             }
+            let up_msg = if is_alt_vk(vk_typed) {
+                WM_SYSKEYUP
+            } else {
+                WM_KEYUP
+            };
             unsafe {
                 PostMessageW(
                     Some(hwnd_from_isize(hwnd)),
-                    WM_KEYUP,
+                    up_msg,
                     WPARAM(vk as usize),
                     LPARAM(lparam_bits as i32 as isize),
                 )
