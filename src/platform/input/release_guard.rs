@@ -168,6 +168,104 @@ impl InputReleaseGuard {
         self.held.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    pub fn has_held_mouse(&self) -> bool {
+        self.held.iter().any(|e| {
+            matches!(
+                e,
+                HeldInputEntry::Tier2Mouse { .. } | HeldInputEntry::Tier3Mouse { .. }
+            )
+        })
+    }
+
+    pub fn held_mouse_entry(&self, button: MouseButton) -> Option<HeldInputEntry> {
+        self.held
+            .iter()
+            .rev()
+            .find(|e| {
+                matches!(
+                    e,
+                    HeldInputEntry::Tier2Mouse { button: b, .. }
+                        | HeldInputEntry::Tier3Mouse { button: b, .. }
+                        if *b == button
+                )
+            })
+            .copied()
+    }
+
+    pub fn last_held_mouse(&self) -> Option<HeldInputEntry> {
+        self.held
+            .iter()
+            .rev()
+            .find(|e| {
+                matches!(
+                    e,
+                    HeldInputEntry::Tier2Mouse { .. } | HeldInputEntry::Tier3Mouse { .. }
+                )
+            })
+            .copied()
+    }
+
+    pub fn held_tier2_mod_vks(&self) -> Vec<VIRTUAL_KEY> {
+        self.held
+            .iter()
+            .filter_map(|e| match *e {
+                HeldInputEntry::Tier2Key { vk, .. } => Some(VIRTUAL_KEY(vk)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn update_held_mouse_pos(&mut self, button: MouseButton, x: i32, y: i32) {
+        for entry in self.held.iter_mut().rev() {
+            match entry {
+                HeldInputEntry::Tier2Mouse {
+                    button: b, cx, cy, ..
+                } if *b == button => {
+                    *cx = x;
+                    *cy = y;
+                    break;
+                }
+                HeldInputEntry::Tier3Mouse {
+                    button: b, nx, ny, ..
+                } if *b == button => {
+                    *nx = x;
+                    *ny = y;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn held_labels(&self) -> Vec<String> {
+        self.held
+            .iter()
+            .rev()
+            .map(|e| match *e {
+                HeldInputEntry::Tier2Mouse { button, .. }
+                | HeldInputEntry::Tier3Mouse { button, .. } => match button {
+                    MouseButton::Left => "mouse_left".to_string(),
+                    MouseButton::Right => "mouse_right".to_string(),
+                    MouseButton::Middle => "mouse_middle".to_string(),
+                },
+                HeldInputEntry::Tier2Key { vk, .. } | HeldInputEntry::Tier3Key { vk } => match vk {
+                    0x11 | 0xA2 | 0xA3 => "key_ctrl".to_string(),
+                    0x10 | 0xA0 | 0xA1 => "key_shift".to_string(),
+                    0x12 | 0xA4 | 0xA5 => "key_alt".to_string(),
+                    0x5B | 0x5C => "key_win".to_string(),
+                    other => format!("key_0x{other:02x}"),
+                },
+                HeldInputEntry::Tier3Unicode { code_unit } => {
+                    format!("unicode_0x{code_unit:04x}")
+                }
+            })
+            .collect()
+    }
+
     pub fn record_tier2_mouse(&mut self, hwnd: isize, button: MouseButton, cx: i32, cy: i32) {
         self.held.push(HeldInputEntry::Tier2Mouse {
             hwnd,

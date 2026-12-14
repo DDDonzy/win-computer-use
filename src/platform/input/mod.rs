@@ -9,8 +9,8 @@ pub use keys::{
 };
 pub use release_guard::InputReleaseGuard;
 pub use takeover::{
-    SendInputFailure, check_esc_key, dispatch_send_input, is_emergency_stopped, is_esc_suppressed,
-    reset_emergency_stop,
+    SendInputFailure, Tier3ProcessMutex, TurnCleanupReport, TurnInputLease, check_esc_key,
+    dispatch_send_input, is_emergency_stopped, is_esc_suppressed, reset_emergency_stop,
 };
 
 use crate::error::{AppError, AppResult};
@@ -20,9 +20,10 @@ use keys::{
     button_dblclk_msg, button_msgs, is_alt_vk, make_key_input, make_mouse_input,
     make_unicode_input, mk_modifier_flags, sendinput_mouse_flags,
 };
+use release_guard::HeldInputEntry;
 use std::time::{Duration, Instant};
 use takeover::{
-    EscSuppressionGuard, TakeoverGuard, ensure_not_stopped_with_cancel,
+    EscSuppressionGuard, ForegroundSession, ensure_not_stopped_with_cancel,
     sleep_checking_esc_and_cancel,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -223,7 +224,9 @@ pub fn win_click(
         button,
         clicks,
         mode,
+        None,
         expected_title,
+        None,
         None,
         None,
         &mut cleanup_sink,
@@ -238,17 +241,33 @@ pub fn win_click_with_context(
     button: &str,
     clicks: u32,
     mode: &str,
+    modifiers: Option<&str>,
     expected_title: Option<&str>,
     deadline: Option<Instant>,
     cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
     cleanup_sink: &mut Vec<String>,
 ) -> AppResult<ActionResult> {
     ensure_not_stopped_with_cancel(deadline, cancel)?;
     let btn = parse_mouse_button(button)?;
     let parsed_mode = parse_input_mode(mode)?;
+    let mod_vks = match modifiers {
+        Some(m) => parse_modifier_keys(m)?,
+        None => Vec::new(),
+    };
+    if parsed_mode == InputMode::Background && !mod_vks.is_empty() {
+        return Err(AppError::guardrail(
+            "background_modifiers_unsupported",
+            "win_click with modifiers is unreliable in explicit mode='background' because apps check synchronous GetKeyState(); use mode='auto' or mode='foreground'",
+        ));
+    }
     let clicks = clicks.min(3);
 
-    let use_tier3 = matches!(parsed_mode, InputMode::Foreground);
+    let use_tier3 = match parsed_mode {
+        InputMode::Foreground => true,
+        InputMode::Background => false,
+        InputMode::Auto => !mod_vks.is_empty(),
+    };
     guard_before_action(hwnd, expected_title, true)?;
 
     let h = hwnd_from_isize(hwnd);
@@ -275,6 +294,9 @@ pub fn win_click_with_context(
                 detail: Some(format!("child={}", format_hwnd(child_isize))),
                 verified: None,
                 changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
             });
         }
 
@@ -336,11 +358,14 @@ pub fn win_click_with_context(
             detail: Some(detail),
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         });
     }
 
     let (sx, sy) = window_point_to_screen(h, x, y)?;
-    let guard = TakeoverGuard::enter(h, false)?;
+    let guard = ForegroundSession::enter(h, false, deadline, cancel, lease, cleanup_sink)?;
     match check_input_occlusion(h, Rect::new(sx, sy, 1, 1)) {
         OcclusionState::Clear => {}
         OcclusionState::Occluded {
@@ -376,6 +401,14 @@ pub fn win_click_with_context(
                 &errs,
             ));
         }
+    }
+
+    if guard.switched_foreground()
+        && let Err(err) = sleep_checking_esc_and_cancel(40, deadline, cancel)
+    {
+        let errs = guard.finish();
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(append_cleanup_to_err(err, &errs));
     }
 
     let (vx, vy, vw, vh) = current_virtual_screen_bounds();
@@ -414,7 +447,39 @@ pub fn win_click_with_context(
             detail: append_cleanup_to_detail(None, &cleanup_errors),
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         });
+    }
+
+    if !mod_vks.is_empty() {
+        let mod_downs: Vec<_> = mod_vks
+            .iter()
+            .map(|&vk| make_key_input(vk, false))
+            .collect();
+        match dispatch_send_input(&mod_downs) {
+            Ok(_) => {
+                for &vk in &mod_vks {
+                    release_guard.record_tier3_key(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().take(fail.sent) {
+                    release_guard.record_tier3_key(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+        if let Err(err) = sleep_checking_esc_and_cancel(12, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
     }
 
     let (down_flag, up_flag) = sendinput_mouse_flags(btn);
@@ -482,6 +547,36 @@ pub fn win_click_with_context(
         }
     }
 
+    if !mod_vks.is_empty() {
+        if let Err(err) = sleep_checking_esc_and_cancel(8, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+        let mod_ups: Vec<_> = mod_vks
+            .iter()
+            .rev()
+            .map(|&vk| make_key_input(vk, true))
+            .collect();
+        match dispatch_send_input(&mod_ups) {
+            Ok(_) => {
+                for &vk in mod_vks.iter().rev() {
+                    release_guard.mark_key_released(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().rev().take(fail.sent) {
+                    release_guard.mark_key_released(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+    }
+
     if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
         let mut errs = release_guard.release_all();
         errs.extend(guard.finish());
@@ -493,6 +588,11 @@ pub fn win_click_with_context(
     let cleanup_errors = guard.finish();
     cleanup_sink.extend(cleanup_errors.iter().cloned());
 
+    let base_detail = modifiers
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!("modifiers={m}"));
+
     Ok(ActionResult {
         ok: true,
         tier: 3,
@@ -503,10 +603,399 @@ pub fn win_click_with_context(
         takeover_ms,
         x: Some(x),
         y: Some(y),
-        detail: append_cleanup_to_detail(None, &cleanup_errors),
+        detail: append_cleanup_to_detail(base_detail, &cleanup_errors),
         verified: None,
         changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
     })
+}
+
+/// Turn-scoped low-level mouse action: `"move"` (hover or drag-move), `"down"`, or `"up"`.
+/// All held buttons/modifiers are recorded in `lease` and guaranteed auto-released on turn exit.
+#[allow(clippy::too_many_arguments)]
+pub fn win_mouse_with_context(
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    action: &str,
+    button: &str,
+    mode: &str,
+    modifiers: Option<&str>,
+    expected_title: Option<&str>,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelToken>,
+    lease: &mut TurnInputLease,
+    cleanup_sink: &mut Vec<String>,
+) -> AppResult<ActionResult> {
+    ensure_not_stopped_with_cancel(deadline, cancel)?;
+    lease.check_mouse_hold_timeout(cleanup_sink)?;
+
+    let act = match action.trim().to_ascii_lowercase().as_str() {
+        "" | "move" | "hover" => "move",
+        "down" | "press" => "down",
+        "up" | "release" => "up",
+        other => {
+            return Err(AppError::invalid_arg(format!(
+                "Invalid win_mouse action '{other}'; expected 'move', 'down', or 'up'"
+            )));
+        }
+    };
+    let btn = parse_mouse_button(button)?;
+    let parsed_mode = parse_input_mode(mode)?;
+    let mod_vks = match modifiers {
+        Some(m) => parse_modifier_keys(m)?,
+        None => Vec::new(),
+    };
+    if parsed_mode == InputMode::Background && !mod_vks.is_empty() {
+        return Err(AppError::guardrail(
+            "background_modifiers_unsupported",
+            "win_mouse with modifiers is unreliable in explicit mode='background'; use mode='auto' or mode='foreground'",
+        ));
+    }
+    guard_before_action(hwnd, expected_title, true)?;
+    let h = hwnd_from_isize(hwnd);
+
+    match act {
+        "move" => {
+            let held = lease.held_inputs().last_held_mouse();
+            let use_tier3 = match held {
+                Some(HeldInputEntry::Tier3Mouse { .. }) => true,
+                Some(HeldInputEntry::Tier2Mouse { .. }) => false,
+                _ => matches!(parsed_mode, InputMode::Foreground),
+            };
+            if !use_tier3 {
+                let (child, cx, cy, _sx, _sy) = if let Some(HeldInputEntry::Tier2Mouse {
+                    hwnd: held_child,
+                    ..
+                }) = held
+                {
+                    let (sx, sy) = window_point_to_screen(h, x, y)?;
+                    let ch = hwnd_from_isize(held_child);
+                    let mut pt = POINT { x: sx, y: sy };
+                    unsafe {
+                        let _ = ScreenToClient(ch, &mut pt);
+                    }
+                    (ch, pt.x, pt.y, sx, sy)
+                } else {
+                    resolve_child_at_window_point(h, x, y)?
+                };
+                let mut wparam_flags = 0usize;
+                if let Some(HeldInputEntry::Tier2Mouse { button: b, .. }) = held {
+                    let (_, _, mk_flag) = button_msgs(b);
+                    wparam_flags |= mk_flag;
+                    wparam_flags |= mk_modifier_flags(&lease.held_inputs().held_tier2_mod_vks());
+                    lease.held_inputs_mut().update_held_mouse_pos(b, cx, cy);
+                }
+                post_msg(
+                    child,
+                    WM_MOUSEMOVE,
+                    WPARAM(wparam_flags),
+                    make_lparam(cx, cy),
+                )?;
+                return Ok(ActionResult {
+                    ok: true,
+                    tier: 2,
+                    method: "win32_bg_mouse_move".to_string(),
+                    hwnd,
+                    hwnd_hex: format_hwnd(hwnd),
+                    takeover_used: false,
+                    takeover_ms: 0,
+                    x: Some(x),
+                    y: Some(y),
+                    detail: Some(format!("child={}", format_hwnd(child.0 as isize))),
+                    verified: None,
+                    changed_pixels: None,
+                    popups: Vec::new(),
+                    matched_text: None,
+                    matched_bbox: None,
+                });
+            }
+
+            let (sx, sy) = window_point_to_screen(h, x, y)?;
+            let guard =
+                ForegroundSession::enter(h, false, deadline, cancel, Some(lease), cleanup_sink)?;
+            let (vx, vy, vw, vh) = current_virtual_screen_bounds();
+            let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
+            let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            if let Err(fail) = dispatch_send_input(&[make_mouse_input(nx, ny, 0, move_flags)]) {
+                let errs = guard.finish();
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+            if let Some(HeldInputEntry::Tier3Mouse { button: b, .. }) = held {
+                lease.held_inputs_mut().update_held_mouse_pos(b, nx, ny);
+            }
+            let takeover_ms = guard.elapsed_ms();
+            let cleanup_errors = guard.finish();
+            cleanup_sink.extend(cleanup_errors.iter().cloned());
+            Ok(ActionResult {
+                ok: true,
+                tier: 3,
+                method: "win32_fg_mouse_move".to_string(),
+                hwnd,
+                hwnd_hex: format_hwnd(hwnd),
+                takeover_used: true,
+                takeover_ms,
+                x: Some(x),
+                y: Some(y),
+                detail: append_cleanup_to_detail(None, &cleanup_errors),
+                verified: None,
+                changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
+            })
+        }
+        "down" => {
+            let use_tier3 = match parsed_mode {
+                InputMode::Foreground => true,
+                InputMode::Background => false,
+                InputMode::Auto => !mod_vks.is_empty(),
+            };
+            if !use_tier3 {
+                let (child, cx, cy, _sx, _sy) = resolve_child_at_window_point(h, x, y)?;
+                let child_isize = child.0 as isize;
+                let (down_msg, _, mk_flag) = button_msgs(btn);
+                let lp = make_lparam(cx, cy);
+                post_msg(child, WM_MOUSEMOVE, WPARAM(0), lp)?;
+                post_msg(child, down_msg, WPARAM(mk_flag), lp)?;
+                lease
+                    .held_inputs_mut()
+                    .record_tier2_mouse(child_isize, btn, cx, cy);
+                lease.mark_mouse_hold_started(hwnd);
+                return Ok(ActionResult {
+                    ok: true,
+                    tier: 2,
+                    method: "win32_bg_mouse_down".to_string(),
+                    hwnd,
+                    hwnd_hex: format_hwnd(hwnd),
+                    takeover_used: false,
+                    takeover_ms: 0,
+                    x: Some(x),
+                    y: Some(y),
+                    detail: Some(format!("child={}", format_hwnd(child_isize))),
+                    verified: None,
+                    changed_pixels: None,
+                    popups: Vec::new(),
+                    matched_text: None,
+                    matched_bbox: None,
+                });
+            }
+
+            let (sx, sy) = window_point_to_screen(h, x, y)?;
+            let guard =
+                ForegroundSession::enter(h, false, deadline, cancel, Some(lease), cleanup_sink)?;
+            match check_input_occlusion(h, Rect::new(sx, sy, 1, 1)) {
+                OcclusionState::Clear => {}
+                OcclusionState::Occluded {
+                    hwnd: occ_hwnd,
+                    title: occ_title,
+                } => {
+                    let errs = guard.finish();
+                    cleanup_sink.extend(errs.iter().cloned());
+                    return Err(append_cleanup_to_err(
+                        AppError::guardrail(
+                            "window_occluded",
+                            format!(
+                                "Target point ({sx}, {sy}) on {} remains occluded by {} ('{}')",
+                                format_hwnd(hwnd),
+                                format_hwnd(occ_hwnd),
+                                occ_title
+                            ),
+                        ),
+                        &errs,
+                    ));
+                }
+                OcclusionState::Unknown { reason } => {
+                    let errs = guard.finish();
+                    cleanup_sink.extend(errs.iter().cloned());
+                    return Err(append_cleanup_to_err(
+                        AppError::guardrail(
+                            "window_occluded",
+                            format!(
+                                "Target point ({sx}, {sy}) on {} occlusion unknown ({reason})",
+                                format_hwnd(hwnd)
+                            ),
+                        ),
+                        &errs,
+                    ));
+                }
+            }
+            if guard.switched_foreground() {
+                sleep_checking_esc_and_cancel(40, deadline, cancel)?;
+            }
+            if !mod_vks.is_empty() {
+                let mod_downs: Vec<_> = mod_vks
+                    .iter()
+                    .map(|&vk| make_key_input(vk, false))
+                    .collect();
+                match dispatch_send_input(&mod_downs) {
+                    Ok(_) => {
+                        for &vk in &mod_vks {
+                            lease.held_inputs_mut().record_tier3_key(vk.0);
+                        }
+                    }
+                    Err(fail) => {
+                        for &vk in mod_vks.iter().take(fail.sent) {
+                            lease.held_inputs_mut().record_tier3_key(vk.0);
+                        }
+                        return Err(fail.into_app_error(&[]));
+                    }
+                }
+                sleep_checking_esc_and_cancel(12, deadline, cancel)?;
+            }
+            let (vx, vy, vw, vh) = current_virtual_screen_bounds();
+            let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
+            let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            let (down_flag, _) = sendinput_mouse_flags(btn);
+            let batch = [
+                make_mouse_input(nx, ny, 0, move_flags),
+                make_mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+            ];
+            match dispatch_send_input(&batch) {
+                Ok(_) => {
+                    lease.held_inputs_mut().record_tier3_mouse(btn, nx, ny);
+                    lease.mark_mouse_hold_started(hwnd);
+                }
+                Err(fail) => {
+                    if fail.sent >= 2 {
+                        lease.held_inputs_mut().record_tier3_mouse(btn, nx, ny);
+                        lease.mark_mouse_hold_started(hwnd);
+                    }
+                    return Err(fail.into_app_error(&[]));
+                }
+            }
+            let takeover_ms = guard.elapsed_ms();
+            let cleanup_errors = guard.finish();
+            cleanup_sink.extend(cleanup_errors.iter().cloned());
+            Ok(ActionResult {
+                ok: true,
+                tier: 3,
+                method: "win32_fg_mouse_down".to_string(),
+                hwnd,
+                hwnd_hex: format_hwnd(hwnd),
+                takeover_used: true,
+                takeover_ms,
+                x: Some(x),
+                y: Some(y),
+                detail: append_cleanup_to_detail(
+                    modifiers
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|m| format!("modifiers={m}")),
+                    &cleanup_errors,
+                ),
+                verified: None,
+                changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
+            })
+        }
+        "up" => {
+            let held = lease.held_inputs().held_mouse_entry(btn);
+            let use_tier3 = match held {
+                Some(HeldInputEntry::Tier3Mouse { .. }) => true,
+                Some(HeldInputEntry::Tier2Mouse { .. }) => false,
+                _ => matches!(parsed_mode, InputMode::Foreground),
+            };
+            if !use_tier3 {
+                let (child, cx, cy, _sx, _sy) = if let Some(HeldInputEntry::Tier2Mouse {
+                    hwnd: held_child,
+                    ..
+                }) = held
+                {
+                    let (sx, sy) = window_point_to_screen(h, x, y)?;
+                    let ch = hwnd_from_isize(held_child);
+                    let mut pt = POINT { x: sx, y: sy };
+                    unsafe {
+                        let _ = ScreenToClient(ch, &mut pt);
+                    }
+                    (ch, pt.x, pt.y, sx, sy)
+                } else {
+                    resolve_child_at_window_point(h, x, y)?
+                };
+                let (_, up_msg, _) = button_msgs(btn);
+                post_msg(child, up_msg, WPARAM(0), make_lparam(cx, cy))?;
+                lease.held_inputs_mut().mark_mouse_released(btn);
+                lease.clear_mouse_hold_if_none();
+                return Ok(ActionResult {
+                    ok: true,
+                    tier: 2,
+                    method: "win32_bg_mouse_up".to_string(),
+                    hwnd,
+                    hwnd_hex: format_hwnd(hwnd),
+                    takeover_used: false,
+                    takeover_ms: 0,
+                    x: Some(x),
+                    y: Some(y),
+                    detail: Some(format!("child={}", format_hwnd(child.0 as isize))),
+                    verified: None,
+                    changed_pixels: None,
+                    popups: Vec::new(),
+                    matched_text: None,
+                    matched_bbox: None,
+                });
+            }
+
+            let (sx, sy) = window_point_to_screen(h, x, y)?;
+            let guard =
+                ForegroundSession::enter(h, false, deadline, cancel, Some(lease), cleanup_sink)?;
+            let (vx, vy, vw, vh) = current_virtual_screen_bounds();
+            let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
+            let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            let (_, up_flag) = sendinput_mouse_flags(btn);
+            let batch = [
+                make_mouse_input(nx, ny, 0, move_flags),
+                make_mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+            ];
+            if let Err(fail) = dispatch_send_input(&batch) {
+                let errs = guard.finish();
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+            lease.held_inputs_mut().mark_mouse_released(btn);
+            lease.clear_mouse_hold_if_none();
+            // If no more mouse buttons are held, release any modifiers held by win_mouse(down).
+            if !lease.has_held_mouse() && !lease.held_inputs().is_empty() {
+                let mod_errs = lease.held_inputs_mut().release_all();
+                cleanup_sink.extend(mod_errs);
+            }
+            let takeover_ms = guard.elapsed_ms();
+            let cleanup_errors = guard.finish();
+            cleanup_sink.extend(cleanup_errors.iter().cloned());
+            Ok(ActionResult {
+                ok: true,
+                tier: 3,
+                method: "win32_fg_mouse_up".to_string(),
+                hwnd,
+                hwnd_hex: format_hwnd(hwnd),
+                takeover_used: true,
+                takeover_ms,
+                x: Some(x),
+                y: Some(y),
+                detail: append_cleanup_to_detail(None, &cleanup_errors),
+                verified: None,
+                changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
+            })
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,6 +1026,7 @@ pub fn win_drag(
         expected_title,
         None,
         None,
+        None,
         &mut cleanup_sink,
     )
 }
@@ -556,6 +1046,7 @@ pub fn win_drag_with_context(
     expected_title: Option<&str>,
     deadline: Option<Instant>,
     cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
     cleanup_sink: &mut Vec<String>,
 ) -> AppResult<ActionResult> {
     ensure_not_stopped_with_cancel(deadline, cancel)?;
@@ -676,12 +1167,15 @@ pub fn win_drag_with_context(
             detail: Some(detail),
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         });
     }
 
     let (sx1, sy1) = window_point_to_screen(h, x1, y1)?;
     let (sx2, sy2) = window_point_to_screen(h, x2, y2)?;
-    let guard = TakeoverGuard::enter(h, false)?;
+    let guard = ForegroundSession::enter(h, false, deadline, cancel, lease, cleanup_sink)?;
     match check_input_occlusion(h, Rect::new(sx1, sy1, 1, 1)) {
         OcclusionState::Clear => {}
         OcclusionState::Occluded {
@@ -891,6 +1385,9 @@ pub fn win_drag_with_context(
         detail: append_cleanup_to_detail(Some(base_detail), &cleanup_errors),
         verified: None,
         changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
     })
 }
 
@@ -914,6 +1411,7 @@ pub fn win_scroll(
         expected_title,
         None,
         None,
+        None,
         &mut cleanup_sink,
     )
 }
@@ -929,6 +1427,7 @@ pub fn win_scroll_with_context(
     expected_title: Option<&str>,
     deadline: Option<Instant>,
     cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
     cleanup_sink: &mut Vec<String>,
 ) -> AppResult<ActionResult> {
     ensure_not_stopped_with_cancel(deadline, cancel)?;
@@ -962,11 +1461,14 @@ pub fn win_scroll_with_context(
             detail: Some(format!("child={}", format_hwnd(child.0 as isize))),
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         });
     }
 
     let (sx, sy) = window_point_to_screen(h, x, y)?;
-    let guard = TakeoverGuard::enter(h, false)?;
+    let guard = ForegroundSession::enter(h, false, deadline, cancel, lease, cleanup_sink)?;
     let (vx, vy, vw, vh) = current_virtual_screen_bounds();
     let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
@@ -1005,6 +1507,9 @@ pub fn win_scroll_with_context(
         detail: append_cleanup_to_detail(None, &cleanup_errors),
         verified: None,
         changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
     })
 }
 
@@ -1074,6 +1579,7 @@ pub fn win_press(
         expected_title,
         None,
         None,
+        None,
         &mut cleanup_sink,
     )
 }
@@ -1087,6 +1593,7 @@ pub fn win_press_with_context(
     expected_title: Option<&str>,
     deadline: Option<Instant>,
     cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
     cleanup_sink: &mut Vec<String>,
 ) -> AppResult<ActionResult> {
     ensure_not_stopped_with_cancel(deadline, cancel)?;
@@ -1164,10 +1671,13 @@ pub fn win_press_with_context(
             detail: Some(detail),
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         });
     }
 
-    let guard = TakeoverGuard::enter(h, force_ime_off)?;
+    let guard = ForegroundSession::enter(h, force_ime_off, deadline, cancel, lease, cleanup_sink)?;
     let includes_esc = chord.includes_escape();
     let _esc_guard = if includes_esc {
         Some(EscSuppressionGuard::enter())
@@ -1186,7 +1696,7 @@ pub fn win_press_with_context(
 
     let abort_with_cleanup = |err: AppError,
                               release_guard: &mut InputReleaseGuard,
-                              guard: TakeoverGuard,
+                              guard: ForegroundSession,
                               cleanup_sink: &mut Vec<String>|
      -> AppError {
         let mut errs = release_guard.release_all();
@@ -1328,6 +1838,9 @@ pub fn win_press_with_context(
         detail: append_cleanup_to_detail(Some(keys.to_string()), &cleanup_errors),
         verified: None,
         changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
     })
 }
 
@@ -1348,6 +1861,7 @@ pub fn win_type(
         expected_title,
         None,
         None,
+        None,
         &mut cleanup_sink,
     )
 }
@@ -1362,6 +1876,7 @@ pub fn win_type_with_context(
     expected_title: Option<&str>,
     deadline: Option<Instant>,
     cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
     cleanup_sink: &mut Vec<String>,
 ) -> AppResult<ActionResult> {
     ensure_not_stopped_with_cancel(deadline, cancel)?;
@@ -1406,22 +1921,27 @@ pub fn win_type_with_context(
                 detail: append_cleanup_to_detail(Some(base_detail), &clip_errs),
                 verified: None,
                 changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
             });
         }
 
-        let guard = match TakeoverGuard::enter(h, force_ime_off) {
-            Ok(g) => g,
-            Err(err) => {
-                let clip_errs = clip_guard.restore();
-                cleanup_sink.extend(clip_errs.iter().cloned());
-                return Err(append_cleanup_to_err(err, &clip_errs));
-            }
-        };
+        let guard =
+            match ForegroundSession::enter(h, force_ime_off, deadline, cancel, lease, cleanup_sink)
+            {
+                Ok(g) => g,
+                Err(err) => {
+                    let clip_errs = clip_guard.restore();
+                    cleanup_sink.extend(clip_errs.iter().cloned());
+                    return Err(append_cleanup_to_err(err, &clip_errs));
+                }
+            };
         let mut release_guard = InputReleaseGuard::new();
         let abort_paste = |err: AppError,
                            release_guard: &mut InputReleaseGuard,
                            clip_guard: clipboard::PrivateClipboardGuard,
-                           guard: TakeoverGuard,
+                           guard: ForegroundSession,
                            cleanup_sink: &mut Vec<String>|
          -> AppError {
             let mut errs = release_guard.release_all();
@@ -1538,6 +2058,9 @@ pub fn win_type_with_context(
             ),
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         });
     }
 
@@ -1572,10 +2095,13 @@ pub fn win_type_with_context(
             detail: Some(detail),
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         });
     }
 
-    let guard = TakeoverGuard::enter(h, force_ime_off)?;
+    let guard = ForegroundSession::enter(h, force_ime_off, deadline, cancel, lease, cleanup_sink)?;
     if guard.switched_foreground()
         && let Err(err) = sleep_checking_esc_and_cancel(45, deadline, cancel)
     {
@@ -1624,6 +2150,9 @@ pub fn win_type_with_context(
         ),
         verified: None,
         changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
     })
 }
 

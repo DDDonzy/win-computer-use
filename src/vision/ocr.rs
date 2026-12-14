@@ -2,7 +2,7 @@ use crate::config::{
     CAPABILITIES_OCR_PROBE_TIMEOUT_MS, MAX_ORPHANED_WORKERS_PER_KIND, WORKER_OP_TIMEOUT_MS,
 };
 use crate::error::{AppError, AppResult};
-use crate::types::{CancelToken, OcrInfo, OcrLine, OcrResult, OcrWord, Rect};
+use crate::types::{CancelToken, OcrInfo, OcrLine, OcrResult, OcrWord, Rect, TextMatch};
 use crate::vision::image::StoredImage;
 use crate::vision::ops::{crop_rgba_slice, resolve_region};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -276,6 +276,147 @@ pub fn clean_ocr_cjk_spaces(text: &str) -> String {
         }
     }
     out
+}
+
+fn normalize_phrase_for_match(raw: &str) -> String {
+    let cleaned = clean_ocr_cjk_spaces(raw.trim());
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_space = false;
+    for c in cleaned.chars() {
+        if c.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn join_ocr_words_clean(words: &[OcrWord]) -> String {
+    let joined = words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    clean_ocr_cjk_spaces(&joined)
+}
+
+fn union_word_bbox(words: &[OcrWord]) -> [u32; 4] {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for w in words {
+        let [x, y, ww, wh] = w.bbox;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x.saturating_add(ww));
+        max_y = max_y.max(y.saturating_add(wh));
+    }
+    if min_x == u32::MAX {
+        [0, 0, 0, 0]
+    } else {
+        [
+            min_x,
+            min_y,
+            max_x.saturating_sub(min_x),
+            max_y.saturating_sub(min_y),
+        ]
+    }
+}
+
+/// Finds all minimal contiguous word spans in `ocr` matching `query` (case-insensitive,
+/// handling multi-word English phrases and space-free CJK spans) and shifts bounding boxes
+/// by `(window_offset_x, window_offset_y)` into 1:1 window-local physical coordinates.
+pub fn match_ocr_phrases(
+    ocr: &OcrResult,
+    query: &str,
+    exact: bool,
+    window_offset_x: i32,
+    window_offset_y: i32,
+) -> AppResult<Vec<TextMatch>> {
+    let q_norm = normalize_phrase_for_match(query);
+    if q_norm.is_empty() {
+        return Err(AppError::invalid_arg("find_text query cannot be empty"));
+    }
+    let matches_norm = |span_norm: &str| -> bool {
+        if exact {
+            span_norm == q_norm
+        } else {
+            span_norm.contains(&q_norm)
+        }
+    };
+
+    let mut out = Vec::new();
+    for line in &ocr.lines {
+        if line.words.is_empty() {
+            let line_norm = normalize_phrase_for_match(&line.text);
+            if matches_norm(&line_norm) {
+                let [lx, ly, lw, lh] = line.bbox;
+                let wx = window_offset_x.saturating_add(lx as i32);
+                let wy = window_offset_y.saturating_add(ly as i32);
+                let ww = lw as i32;
+                let wh = lh as i32;
+                out.push(TextMatch {
+                    text: line.text.clone(),
+                    bbox: [wx, wy, ww, wh],
+                    center: [wx + ww / 2, wy + wh / 2],
+                });
+            }
+            continue;
+        }
+
+        let words = &line.words;
+        let mut cursor = 0usize;
+        while cursor < words.len() {
+            let mut found_span: Option<(usize, usize, String)> = None;
+            'outer: for start in cursor..words.len() {
+                for j in start..words.len() {
+                    let raw_span = join_ocr_words_clean(&words[start..=j]);
+                    let span_norm = normalize_phrase_for_match(&raw_span);
+                    if matches_norm(&span_norm) {
+                        let mut left = start;
+                        while left < j {
+                            let tighter = join_ocr_words_clean(&words[(left + 1)..=j]);
+                            if matches_norm(&normalize_phrase_for_match(&tighter)) {
+                                left += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let tight_text = join_ocr_words_clean(&words[left..=j]);
+                        found_span = Some((left, j, tight_text));
+                        break 'outer;
+                    }
+                    if exact && span_norm.len() > q_norm.len() {
+                        break;
+                    }
+                }
+            }
+            if let Some((left, right, text)) = found_span {
+                let [bx, by, bw, bh] = union_word_bbox(&words[left..=right]);
+                let wx = window_offset_x.saturating_add(bx as i32);
+                let wy = window_offset_y.saturating_add(by as i32);
+                let ww = bw as i32;
+                let wh = bh as i32;
+                out.push(TextMatch {
+                    text,
+                    bbox: [wx, wy, ww, wh],
+                    center: [wx + ww / 2, wy + wh / 2],
+                });
+                cursor = right + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn recognize_on_mta(
@@ -787,5 +928,103 @@ mod tests {
         );
         assert_eq!(clean_ocr_cjk_spaces("HELLO   RUST 2026"), "HELLO RUST 2026");
         assert_eq!(clean_ocr_cjk_spaces("第 一 行\n第 二 行"), "第一行\n第二行");
+    }
+
+    #[test]
+    fn match_ocr_phrases_handles_multiword_cjk_case_and_window_offsets() {
+        let ocr = OcrResult {
+            text: String::new(),
+            lang: "en-US".into(),
+            lines: vec![
+                OcrLine {
+                    text: "File Edit Create Lights Directional Light Point Light".into(),
+                    bbox: [0, 10, 600, 20],
+                    words: vec![
+                        OcrWord {
+                            text: "File".into(),
+                            bbox: [10, 10, 30, 20],
+                        },
+                        OcrWord {
+                            text: "Edit".into(),
+                            bbox: [50, 10, 30, 20],
+                        },
+                        OcrWord {
+                            text: "Create".into(),
+                            bbox: [90, 10, 50, 20],
+                        },
+                        OcrWord {
+                            text: "Directional".into(),
+                            bbox: [200, 10, 80, 20],
+                        },
+                        OcrWord {
+                            text: "Light".into(),
+                            bbox: [286, 10, 44, 20],
+                        },
+                        OcrWord {
+                            text: "Point".into(),
+                            bbox: [350, 10, 40, 20],
+                        },
+                        OcrWord {
+                            text: "Light".into(),
+                            bbox: [396, 10, 44, 20],
+                        },
+                    ],
+                },
+                OcrLine {
+                    text: "保存场景 取消".into(),
+                    bbox: [10, 50, 200, 24],
+                    words: vec![
+                        OcrWord {
+                            text: "保".into(),
+                            bbox: [10, 50, 20, 24],
+                        },
+                        OcrWord {
+                            text: "存".into(),
+                            bbox: [30, 50, 20, 24],
+                        },
+                        OcrWord {
+                            text: "场".into(),
+                            bbox: [50, 50, 20, 24],
+                        },
+                        OcrWord {
+                            text: "景".into(),
+                            bbox: [70, 50, 20, 24],
+                        },
+                        OcrWord {
+                            text: "取".into(),
+                            bbox: [120, 50, 20, 24],
+                        },
+                        OcrWord {
+                            text: "消".into(),
+                            bbox: [140, 50, 20, 24],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        // Multi-word English case-insensitive + window offset shift (100, 200)
+        let dir = match_ocr_phrases(&ocr, "directional light", false, 100, 200).unwrap();
+        assert_eq!(dir.len(), 1);
+        assert_eq!(dir[0].text, "Directional Light");
+        assert_eq!(dir[0].bbox, [300, 210, 130, 20]);
+        assert_eq!(dir[0].center, [365, 220]);
+
+        // Duplicate word matches return multiple non-overlapping spans in reading order
+        let lights = match_ocr_phrases(&ocr, "Light", true, 0, 0).unwrap();
+        assert_eq!(lights.len(), 2);
+        assert_eq!(lights[0].bbox, [286, 10, 44, 20]);
+        assert_eq!(lights[1].bbox, [396, 10, 44, 20]);
+
+        // CJK contiguous single-char words match space-free query
+        let cjk = match_ocr_phrases(&ocr, "保存场景", true, 5, 10).unwrap();
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].text, "保存场景");
+        assert_eq!(cjk[0].bbox, [15, 60, 80, 24]);
+        assert_eq!(cjk[0].center, [55, 72]);
+
+        // Exact mode rejects partial substring
+        let no_exact = match_ocr_phrases(&ocr, "Direct", true, 0, 0).unwrap();
+        assert!(no_exact.is_empty());
     }
 }

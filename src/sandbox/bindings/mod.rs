@@ -5,13 +5,13 @@ pub mod window;
 
 use crate::error::{AppError, AppResult};
 use crate::platform::{
-    input::InputMode,
+    input::{InputMode, TurnInputLease},
     overlay,
     uia::UiaClient,
     window::{hwnd_from_isize, rect_from_win32},
 };
 use crate::sandbox::args::{ArgExtractor, round_f64_to_i32};
-use crate::sandbox::bridge::SandboxCallArgs;
+use crate::sandbox::bridge::{SandboxCallArgs, SharedStdoutBuffer};
 use crate::sandbox::registry::{HostFunction, find_spec};
 use crate::types::{CancelToken, ExecutionState, Rect, Telemetry, format_hwnd};
 use crate::vision::image::PreviewView;
@@ -265,10 +265,15 @@ pub(crate) fn dispatch_host_call(
     storage_ctx: &StorageHostContext<'_>,
     telemetry: &mut Telemetry,
     exec_state: &mut ExecutionState,
+    turn_lease: &mut TurnInputLease,
+    stdout_buf: &SharedStdoutBuffer,
     images: &mut ImageRegistry,
     views: &mut ViewRegistry,
     uia: &UiaClient,
 ) -> AppResult<Value> {
+    turn_lease.check_mouse_hold_timeout(&mut exec_state.cleanup_errors)?;
+    turn_lease.release_focus_if_idle(&mut exec_state.cleanup_errors);
+
     if storage_ctx.read_only && func.is_side_effecting() {
         return Err(AppError::guardrail(
             "read_only_mode",
@@ -298,6 +303,7 @@ pub(crate) fn dispatch_host_call(
             storage_ctx.no_foreground,
             telemetry,
             exec_state,
+            turn_lease,
         ),
 
         HostFunction::Snap
@@ -308,6 +314,7 @@ pub(crate) fn dispatch_host_call(
         | HostFunction::ImgDiff
         | HostFunction::ImgFindColor
         | HostFunction::ImgOcr
+        | HostFunction::FindText
         | HostFunction::WaitForChange => capture_vision::dispatch(
             func,
             ext,
@@ -316,6 +323,8 @@ pub(crate) fn dispatch_host_call(
             cancel,
             esc_guard,
             storage_ctx,
+            exec_state,
+            turn_lease,
             images,
             views,
         ),
@@ -324,6 +333,8 @@ pub(crate) fn dispatch_host_call(
         | HostFunction::UiInvoke
         | HostFunction::UiSetValue
         | HostFunction::WinClick
+        | HostFunction::ClickText
+        | HostFunction::WinMouse
         | HostFunction::WinDrag
         | HostFunction::WinScroll
         | HostFunction::WinPress
@@ -338,6 +349,9 @@ pub(crate) fn dispatch_host_call(
             storage_ctx.allow_screen_fallback,
             telemetry,
             exec_state,
+            turn_lease,
+            stdout_buf,
+            images,
             views,
             uia,
         ),

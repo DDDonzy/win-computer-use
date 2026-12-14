@@ -50,6 +50,10 @@ pub struct ExecutionState {
     pub retry: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleanup_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_released: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_unclean: bool,
 }
 
 impl ExecutionState {
@@ -61,6 +65,8 @@ impl ExecutionState {
             effects: "none".to_string(),
             retry: "safe".to_string(),
             cleanup_errors: Vec::new(),
+            auto_released: Vec::new(),
+            cancel_unclean: false,
         }
     }
 }
@@ -236,6 +242,47 @@ pub struct WindowInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinimalWindowInfo {
+    pub hwnd: isize,
+    pub hwnd_hex: String,
+    pub title: String,
+    pub class_name: String,
+    pub rect: Rect,
+    pub foreground: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_hwnd: Option<isize>,
+}
+
+impl From<WindowInfo> for MinimalWindowInfo {
+    fn from(w: WindowInfo) -> Self {
+        Self {
+            hwnd: w.hwnd,
+            hwnd_hex: w.hwnd_hex,
+            title: w.title,
+            class_name: w.class_name,
+            rect: w.rect,
+            foreground: w.foreground,
+            elevated: w.elevated,
+            owner_hwnd: w.owner_hwnd,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupInfo {
+    pub hwnd: isize,
+    pub hwnd_hex: String,
+    pub title: String,
+    pub class_name: String,
+    pub rect: Rect,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_hwnd: Option<isize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardStatus {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +377,8 @@ pub struct PreviewInfo {
     pub inline_omitted_reason: Option<String>,
     pub method: String,
     pub trusted_for_background: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub popups: Vec<PopupInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -387,6 +436,21 @@ pub struct OcrResult {
     pub lines: Vec<OcrLine>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMatch {
+    pub text: String,
+    pub bbox: [i32; 4],
+    pub center: [i32; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindTextResult {
+    pub matches: Vec<TextMatch>,
+    pub coord_space: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+}
+
 fn is_zero_isize(v: &isize) -> bool {
     *v == 0
 }
@@ -437,6 +501,12 @@ pub struct ActionResult {
     pub verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_pixels: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub popups: Vec<PopupInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_bbox: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,6 +638,7 @@ mod tests {
             inline_omitted_reason: Some("return_image_false".into()),
             method: "synthetic".into(),
             trusted_for_background: true,
+            popups: Vec::new(),
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("base64_png").is_none());
@@ -614,6 +685,9 @@ mod tests {
             detail: None,
             verified: None,
             changed_pixels: None,
+            popups: Vec::new(),
+            matched_text: None,
+            matched_bbox: None,
         };
         let av = serde_json::to_value(&act).unwrap();
         assert_eq!(av["takeover_used"], serde_json::json!(false));

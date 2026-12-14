@@ -637,7 +637,7 @@ impl CapabilitiesReader for MockCapReader {
         Ok(CapabilitiesReport {
             server: ServerInfo {
                 name: "win-computer-use".to_string(),
-                version: "0.8.0".to_string(),
+                version: "0.9.0".to_string(),
                 sandbox: "rustpython-0.6.0".to_string(),
                 max_turn_ms: 2_000,
                 esc_monitor: "disabled".to_string(),
@@ -709,6 +709,8 @@ impl McpBackend for BlockingMockBackend {
             effects: "none".to_string(),
             retry: "safe".to_string(),
             cleanup_errors: Vec::new(),
+            auto_released: Vec::new(),
+            cancel_unclean: false,
         };
         *self.last_execution.lock().unwrap() = Some(state.clone());
         if ctx.cancel_token.is_cancelled() {
@@ -994,7 +996,7 @@ h = help()
     );
     assert_eq!(
         out_ro.result,
-        Some(json!({ "wins_list": true, "help_count": 25 }))
+        Some(json!({ "wins_list": true, "help_count": 28 }))
     );
 
     // Side-effecting actions fail with read_only_mode

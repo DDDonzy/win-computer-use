@@ -197,6 +197,8 @@ pub fn run_stdio_loop_with_observer<B: McpBackend, R: BufRead + Send, W: Write +
                                     effects: "none".to_string(),
                                     retry: "safe".to_string(),
                                     cleanup_errors: Vec::new(),
+                                    auto_released: Vec::new(),
+                                    cancel_unclean: false,
                                 }),
                             };
                             let resp = format_exec_tool_response(id, attach_images, aborted_output);
@@ -239,6 +241,8 @@ pub fn run_stdio_loop_with_observer<B: McpBackend, R: BufRead + Send, W: Write +
                                     effects: "none".to_string(),
                                     retry: "safe".to_string(),
                                     cleanup_errors: Vec::new(),
+                                    auto_released: Vec::new(),
+                                    cancel_unclean: false,
                                 }),
                             };
                             let resp = format_exec_tool_response(id, attach_images, timeout_output);

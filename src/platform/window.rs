@@ -1,8 +1,9 @@
+use crate::config::MAX_POPUPS_REPORTED;
 use crate::error::{AppError, AppResult};
 pub use crate::platform::desktop::{
     enum_default_desktop_hwnds, query_thread_desktop, try_switch_thread_desktop_to_default,
 };
-use crate::types::{GuardStatus, ImeInfo, Rect, WindowInfo, format_hwnd};
+use crate::types::{GuardStatus, ImeInfo, PopupInfo, Rect, WindowInfo, format_hwnd};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -337,6 +338,146 @@ pub fn win_list_filtered(
         }
     }
     Ok(results)
+}
+
+pub fn window_pid(hwnd: isize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd_from_isize(hwnd), Some(&mut pid));
+    }
+    pid
+}
+
+pub fn is_noise_popup_class(class_name: &str) -> bool {
+    let c = class_name.trim().to_ascii_lowercase();
+    matches!(
+        c.as_str(),
+        "sysshadow" | "tooltips_class32" | "ime" | "msctfime ui" | "default ime"
+    ) || c.contains("tooltip")
+}
+
+pub fn classify_popup_kind(
+    class_name: &str,
+    title: &str,
+    owner_hwnd: Option<isize>,
+) -> &'static str {
+    let c = class_name.trim().to_ascii_lowercase();
+    if c == "#32768"
+        || c == "combolbox"
+        || c.contains("popup")
+        || c.contains("menu")
+        || c.contains("dropdown")
+    {
+        "menu"
+    } else if c == "#32770"
+        || c.contains("dialog")
+        || (!title.trim().is_empty() && owner_hwnd.is_some())
+    {
+        "dialog"
+    } else {
+        "popup"
+    }
+}
+
+pub fn filter_popups_for_window(
+    target_hwnd: isize,
+    target_pid: u32,
+    candidates: &[WindowInfo],
+) -> Vec<PopupInfo> {
+    let mut scored: Vec<(u8, PopupInfo)> = Vec::new();
+    for w in candidates {
+        if w.hwnd == target_hwnd || crate::platform::overlay::is_overlay_hwnd(w.hwnd) {
+            continue;
+        }
+        if !w.visible || w.cloaked || w.minimized || w.rect.w < 16 || w.rect.h < 16 {
+            continue;
+        }
+        let owned_by_target = w.owner_hwnd == Some(target_hwnd);
+        let same_pid = target_pid != 0 && w.pid == target_pid;
+        if !owned_by_target && !same_pid {
+            continue;
+        }
+        if is_noise_popup_class(&w.class_name) {
+            continue;
+        }
+        let kind = classify_popup_kind(&w.class_name, &w.title, w.owner_hwnd);
+        // Skip empty-title generic helper windows unless they are menus or directly owned.
+        if w.title.trim().is_empty() && kind != "menu" && !owned_by_target {
+            continue;
+        }
+        let rank = match (kind == "menu", owned_by_target, !w.title.trim().is_empty()) {
+            (true, _, _) => 0,
+            (false, true, true) => 1,
+            (false, true, false) => 2,
+            (false, false, true) => 3,
+            (false, false, false) => 4,
+        };
+        scored.push((
+            rank,
+            PopupInfo {
+                hwnd: w.hwnd,
+                hwnd_hex: w.hwnd_hex.clone(),
+                title: w.title.clone(),
+                class_name: w.class_name.clone(),
+                rect: w.rect,
+                kind: kind.to_string(),
+                owner_hwnd: w.owner_hwnd,
+            },
+        ));
+    }
+    scored.sort_by_key(|(rank, _)| *rank);
+    scored
+        .into_iter()
+        .take(MAX_POPUPS_REPORTED)
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// Fast-path enumeration of active visible non-noise popups/menus/owned dialogs for `target_hwnd`.
+pub fn list_popups_for_window(target_hwnd: isize) -> Vec<PopupInfo> {
+    if target_hwnd == 0 {
+        return Vec::new();
+    }
+    let target_h = hwnd_from_isize(target_hwnd);
+    let target_pid = window_pid(target_hwnd);
+    let Ok(hwnds) = enum_default_desktop_hwnds() else {
+        return Vec::new();
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    let mut candidates = Vec::new();
+    for h in hwnds {
+        let hv = isize_from_hwnd(h);
+        if hv == target_hwnd || crate::platform::overlay::is_overlay_hwnd(hv) {
+            continue;
+        }
+        unsafe {
+            if !IsWindowVisible(h).as_bool() {
+                continue;
+            }
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(h, Some(&mut pid));
+            let owned = GetWindow(h, GW_OWNER).ok() == Some(target_h);
+            if !owned && (target_pid == 0 || pid != target_pid) {
+                continue;
+            }
+        }
+        if let Some(info) = inspect_window_with_fg(h, fg) {
+            candidates.push(info);
+        }
+    }
+    filter_popups_for_window(target_hwnd, target_pid, &candidates)
+}
+
+pub fn diff_new_popups(before: &[PopupInfo], after: &[PopupInfo]) -> Vec<PopupInfo> {
+    let seen: HashSet<isize> = before.iter().map(|p| p.hwnd).collect();
+    after
+        .iter()
+        .filter(|p| !seen.contains(&p.hwnd))
+        .cloned()
+        .collect()
 }
 
 pub fn select_window_by_side(
@@ -1144,5 +1285,54 @@ mod tests {
         let state = win_state().expect("win_state should succeed");
         assert!(state.get("ime").is_some());
         assert!(state.get("thread_desktop").is_some());
+    }
+
+    #[test]
+    fn popup_filtering_excludes_noise_and_keeps_qt_menus_and_dialogs() {
+        let mut main = dummy_window(0x100, 0, "App", "Qt5QWindowIcon", "app.exe");
+        main.pid = 777;
+
+        let mut shadow = dummy_window(0x101, 10, "", "SysShadow", "app.exe");
+        shadow.pid = 777;
+        shadow.owner_hwnd = Some(0x100);
+
+        let mut tooltip = dummy_window(0x102, 10, "Tip", "Qt5QWindowToolTipSaveBits", "app.exe");
+        tooltip.pid = 777;
+
+        let mut ime = dummy_window(0x103, 10, "", "MSCTFIME UI", "app.exe");
+        ime.pid = 777;
+
+        let mut tiny = dummy_window(0x104, 10, "Tiny", "#32770", "app.exe");
+        tiny.pid = 777;
+        tiny.rect = Rect::new(0, 0, 8, 8);
+
+        let mut qt_menu = dummy_window(
+            0x105,
+            20,
+            "",
+            "Qt5QWindowPopupDropShadowSaveBits",
+            "app.exe",
+        );
+        qt_menu.pid = 777;
+        qt_menu.owner_hwnd = Some(0x100);
+
+        let mut dlg = dummy_window(0x106, 30, "Assign New Material", "#32770", "app.exe");
+        dlg.pid = 777;
+        dlg.owner_hwnd = Some(0x100);
+
+        let mut other_proc = dummy_window(0x200, 40, "Browser", "Chrome_WidgetWin_1", "chrome.exe");
+        other_proc.pid = 999;
+
+        let all = vec![main, shadow, tooltip, ime, tiny, qt_menu, dlg, other_proc];
+        let popups = filter_popups_for_window(0x100, 777, &all);
+        assert_eq!(popups.len(), 2);
+        assert_eq!(popups[0].hwnd, 0x105);
+        assert_eq!(popups[0].kind, "menu");
+        assert_eq!(popups[1].hwnd, 0x106);
+        assert_eq!(popups[1].kind, "dialog");
+
+        let diff = diff_new_popups(&popups[1..], &popups);
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].hwnd, 0x105);
     }
 }

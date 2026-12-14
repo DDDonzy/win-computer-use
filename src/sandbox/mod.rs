@@ -6,6 +6,7 @@ pub mod registry;
 use crate::config::{MAX_INLINE_IMAGES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, RuntimeConfig};
 use crate::error::{AppError, AppResult};
 use crate::platform::{
+    input::TurnInputLease,
     overlay::{self, ActiveTaskGuard},
     uia::UiaClient,
 };
@@ -29,6 +30,8 @@ use rustpython_vm::scope::Scope;
 use rustpython_vm::signal::{self, UserSignalSender};
 use rustpython_vm::{Interpreter, PyResult, Settings, VirtualMachine};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -737,6 +740,8 @@ impl SandboxSession {
             effects: "none".to_string(),
             retry: "safe".to_string(),
             cleanup_errors: Vec::new(),
+            auto_released: Vec::new(),
+            cancel_unclean: false,
         });
         self.sync_snapshot();
     }
@@ -749,6 +754,8 @@ impl SandboxSession {
             effects: "none".to_string(),
             retry: "safe".to_string(),
             cleanup_errors: Vec::new(),
+            auto_released: Vec::new(),
+            cancel_unclean: false,
         });
         self.sync_snapshot();
     }
@@ -878,6 +885,7 @@ impl SandboxSession {
             allowed_roots: &allowed_roots,
         };
 
+        let mut turn_lease = TurnInputLease::new();
         let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
             run_vm_loop(
                 vm_actor,
@@ -890,6 +898,7 @@ impl SandboxSession {
                 &storage_ctx,
                 &mut telemetry,
                 &mut exec_state,
+                &mut turn_lease,
                 &mut abort_kind,
                 &mut abort_msg,
                 images,
@@ -897,6 +906,24 @@ impl SandboxSession {
                 uia,
             )
         }));
+
+        let abnormal_exit = !matches!(caught, Ok(VmLoopOutcome::Ok(_)))
+            || abort_kind != AbortKind::None
+            || esc_guard.esc_fired_this_exec();
+        let cleanup_report = turn_lease.finish_turn(abnormal_exit);
+        exec_state
+            .cleanup_errors
+            .extend(cleanup_report.cleanup_errors);
+        exec_state.cancel_unclean = cleanup_report.cancel_unclean;
+        if !cleanup_report.auto_released.is_empty() {
+            if !abnormal_exit {
+                vm_actor.stdout_buf.append_str(&format!(
+                    "[win_mouse] auto-released at end of computer_exec: [{}] (pair down/up within the same call)\n",
+                    cleanup_report.auto_released.join(", ")
+                ));
+            }
+            exec_state.auto_released = cleanup_report.auto_released;
+        }
 
         let print_buf = vm_actor.stdout_buf.take_string();
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -906,21 +933,36 @@ impl SandboxSession {
 
         let pending = self.views.take_pending_previews_with_bytes();
         let mut previews = Vec::with_capacity(pending.len());
-        for (idx, (mut info, maybe_bytes)) in pending.into_iter().enumerate() {
+        let mut inlined_count = 0usize;
+        let mut seen_hashes: HashSet<(u64, usize)> = HashSet::new();
+        for (mut info, maybe_bytes) in pending {
             if args.return_image {
-                if idx < MAX_INLINE_IMAGES {
-                    if let Some(bytes) = maybe_bytes {
-                        info.base64_png = Some(image_store::base64_png_from_bytes(&bytes));
-                        info.inlined = true;
-                        info.inline_omitted_reason = None;
-                    } else if let Ok(b64) = image_store::base64_png_from_path(&info.path) {
-                        info.base64_png = Some(b64);
-                        info.inlined = true;
-                        info.inline_omitted_reason = None;
-                    } else {
-                        info.base64_png = None;
-                        info.inlined = false;
-                        info.inline_omitted_reason = Some("inline_encode_failed".to_string());
+                if inlined_count < MAX_INLINE_IMAGES {
+                    let raw_bytes = match maybe_bytes {
+                        Some(bytes) => Ok(bytes),
+                        None => std::fs::read(&info.path),
+                    };
+                    match raw_bytes {
+                        Ok(bytes) => {
+                            let mut hasher = DefaultHasher::new();
+                            bytes.hash(&mut hasher);
+                            let sig = (hasher.finish(), bytes.len());
+                            if !seen_hashes.insert(sig) {
+                                info.base64_png = None;
+                                info.inlined = false;
+                                info.inline_omitted_reason = Some("duplicate_in_turn".to_string());
+                            } else {
+                                info.base64_png = Some(image_store::base64_png_from_bytes(&bytes));
+                                info.inlined = true;
+                                info.inline_omitted_reason = None;
+                                inlined_count += 1;
+                            }
+                        }
+                        Err(_) => {
+                            info.base64_png = None;
+                            info.inlined = false;
+                            info.inline_omitted_reason = Some("inline_encode_failed".to_string());
+                        }
                     }
                 } else {
                     info.base64_png = None;
@@ -1096,6 +1138,7 @@ fn run_vm_loop(
     storage_ctx: &StorageHostContext<'_>,
     telemetry: &mut Telemetry,
     exec_state: &mut ExecutionState,
+    turn_lease: &mut TurnInputLease,
     abort_kind: &mut AbortKind,
     abort_msg: &mut Option<String>,
     images: &mut ImageRegistry,
@@ -1168,6 +1211,17 @@ fn run_vm_loop(
                         .clone()
                         .unwrap_or_else(|| "Execution aborted".to_string());
                     let _ = reply_tx.send(HostReply::FatalAbort(msg));
+                    continue;
+                }
+                if dur_ms >= 1000.0 {
+                    turn_lease.release_focus_before_long_wait(&mut exec_state.cleanup_errors);
+                }
+                if let Err(hold_err) =
+                    turn_lease.check_mouse_hold_timeout(&mut exec_state.cleanup_errors)
+                {
+                    *abort_kind = AbortKind::Timeout;
+                    *abort_msg = Some(hold_err.message.clone());
+                    let _ = reply_tx.send(HostReply::FatalAbort(hold_err.message));
                     continue;
                 }
                 let sleep_res = sleep_bounded_checking_esc(
@@ -1244,6 +1298,8 @@ fn run_vm_loop(
                     storage_ctx,
                     telemetry,
                     exec_state,
+                    turn_lease,
+                    &vm_actor.stdout_buf,
                     images,
                     views,
                     uia,
@@ -1400,7 +1456,37 @@ fn contextual_error_hint(err: &ExecError, exec_state: &ExecutionState) -> Option
     }
     if msg.contains("[capture_occluded]") || msg.contains("[window_occluded]") {
         return Some(
-            "Another window or layered overlay covers the target. Use method='print_window' or 'window_bitblt' for background capture, or bring the target to front with win_focus before screen capture or foreground input."
+            "Another window or floating dialog covers the target point. Use mode='background' (Tier 2), interact with or close the blocker_hwnd (e.g. win_press(blocker_hwnd, 'esc')), or call win_focus on the target."
+                .to_string(),
+        );
+    }
+    if msg.contains("[modal_blocking]") {
+        return Some(
+            "Target window is blocked by an active modal dialog (see blocker_hwnd). Inspect and interact with the modal dialog first, or dismiss it with win_press(blocker_hwnd, 'esc')."
+                .to_string(),
+        );
+    }
+    if msg.contains("[foreground_lock_failed]") {
+        return Some(
+            "Windows foreground lock prevented activating the target window. Retry with mode='background' / UIA, or inspect whether an elevated window currently holds foreground."
+                .to_string(),
+        );
+    }
+    if msg.contains("[foreground_lost]") {
+        return Some(
+            "Foreground focus moved to another application during the turn (likely the user switched windows). Do not fight the user; pause or confirm before retrying foreground actions."
+                .to_string(),
+        );
+    }
+    if msg.contains("[desktop_input_busy]") {
+        return Some(
+            "Another win-computer-use instance currently holds foreground desktop input. Wait briefly and retry, or use background mode='background' / UIA on your own target window."
+                .to_string(),
+        );
+    }
+    if msg.contains("[background_modifiers_unsupported]") {
+        return Some(
+            "Modifier clicks/mouse actions require synchronous keyboard state in target apps. Pass mode='auto' (default) or mode='foreground' instead of mode='background'."
                 .to_string(),
         );
     }

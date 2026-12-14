@@ -1,10 +1,10 @@
 use crate::error::{AppError, AppResult};
-use crate::platform::{launcher, window as win32_window};
+use crate::platform::{input::TurnInputLease, launcher, window as win32_window};
 use crate::sandbox::args::ArgExtractor;
 use crate::sandbox::bindings::{EscGuard, system::sleep_bounded_checking_esc};
 use crate::sandbox::bridge::serialize_to_json;
 use crate::sandbox::registry::HostFunction;
-use crate::types::{CancelToken, ExecutionState, Telemetry, format_hwnd};
+use crate::types::{CancelToken, ExecutionState, MinimalWindowInfo, Telemetry, format_hwnd};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ pub(crate) fn dispatch(
     no_foreground: bool,
     telemetry: &mut Telemetry,
     exec_state: &mut ExecutionState,
+    turn_lease: &mut TurnInputLease,
 ) -> AppResult<Value> {
     match func {
         HostFunction::WinList => {
@@ -27,6 +28,7 @@ pub(crate) fn dispatch(
             let process = ext.opt_str("process")?;
             let visible_only = ext.default_bool("visible_only")?;
             let pid = ext.opt_u32_rounded("pid")?;
+            let minimal = ext.default_bool("minimal")?;
             ext.finish()?;
             let wins = win32_window::win_list_filtered(
                 title.as_deref(),
@@ -35,7 +37,13 @@ pub(crate) fn dispatch(
                 visible_only,
                 pid,
             )?;
-            serialize_to_json(&wins)
+            if minimal {
+                let slim: Vec<MinimalWindowInfo> =
+                    wins.into_iter().map(MinimalWindowInfo::from).collect();
+                serialize_to_json(&slim)
+            } else {
+                serialize_to_json(&wins)
+            }
         }
         HostFunction::WinInfo => {
             let hwnd = ext.req_hwnd("hwnd")?;
@@ -77,6 +85,7 @@ pub(crate) fn dispatch(
                 ));
             }
             esc_guard.check_not_aborted()?;
+            turn_lease.release_focus_lease(&mut exec_state.cleanup_errors);
             exec_state.effects = "possible".to_string();
             exec_state.retry = "inspect_first".to_string();
             let ok = win32_window::win_focus(hwnd)?;
@@ -97,6 +106,9 @@ pub(crate) fn dispatch(
             let wait_timeout_ms = ext.default_u64("timeout_ms")?;
             let poll_ms = ext.default_u64("poll_ms")?.clamp(20, 500);
             ext.finish()?;
+            if wait_timeout_ms > 500 {
+                turn_lease.release_focus_before_long_wait(&mut exec_state.cleanup_errors);
+            }
 
             let wait_end = (Instant::now() + Duration::from_millis(wait_timeout_ms)).min(deadline);
             loop {
@@ -158,6 +170,7 @@ pub(crate) fn dispatch(
             let launch_timeout_ms = ext.default_u64("timeout_ms")?;
             ext.finish()?;
             esc_guard.check_not_aborted()?;
+            turn_lease.release_focus_lease(&mut exec_state.cleanup_errors);
             exec_state.effects = "possible".to_string();
             exec_state.retry = "inspect_first".to_string();
             let remaining_ms = deadline

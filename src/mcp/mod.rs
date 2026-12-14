@@ -240,10 +240,9 @@ pub(crate) fn format_exec_tool_response(
     }
 
     if output.ok
-        && output
-            .execution
-            .as_ref()
-            .is_some_and(|e| e.cleanup_errors.is_empty())
+        && output.execution.as_ref().is_some_and(|e| {
+            e.cleanup_errors.is_empty() && e.auto_released.is_empty() && !e.cancel_unclean
+        })
     {
         output.execution = None;
     }
@@ -669,6 +668,7 @@ mod tests {
                     inline_omitted_reason: None,
                     method: "print_window".into(),
                     trusted_for_background: true,
+                    popups: Vec::new(),
                 },
                 PreviewInfo {
                     view_id: "view_2".into(),
@@ -687,6 +687,7 @@ mod tests {
                     inline_omitted_reason: Some("inline_limit_exceeded".into()),
                     method: "screen_bitblt".into(),
                     trusted_for_background: false,
+                    popups: Vec::new(),
                 },
             ],
             telemetry: Telemetry {

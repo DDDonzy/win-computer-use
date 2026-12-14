@@ -7,15 +7,15 @@ Works with **any MCP-compatible AI Agent** — Claude Code, OpenAI Codex CLI, Cu
 
 - **Code-Mode MCP (Strictly 2 Tools)**:
   - `computer_capabilities` (read-only): DPI awareness, monitors, `WinSta0\Default`, foreground IME, WinRT OCR languages, tiers, limits, and session state.
-  - `computer_exec`: persistent in-process RustPython sandbox exposing **25 host functions** (`img_id`, `view_id`, and variables persist across calls; `import time; time.sleep(s)` is cancellable).
+  - `computer_exec`: persistent in-process RustPython sandbox exposing **28 host functions** (`img_id`, `view_id`, and variables persist across calls; `import time; time.sleep(s)` is cancellable).
 - **Non-Intrusive Background-First 3-Tier Input**:
-  - **Tier 1 (COM UIA)**: `ui_tree`, `ui_invoke`, `ui_set_value` — cached batch COM traversal (`IUIAutomationCacheRequest`), `AutoSetFocus=false`, focus-free and IME-immune.
-  - **Tier 2 (Win32 Background — Default)**: `win_click` (with `WM_*BUTTONDBLCLK` double-click), `win_drag` (with optional `modifiers`), `win_scroll`, `win_type` (or atomic private clipboard `paste=True` hidden from `Win+V` history), and single-key `win_press` work behind covering windows without stealing foreground focus; optional `verify_region` verifies effect and auto-falls back to Tier 3 only when needed.
-  - **Tier 3 (Foreground Fallback)**: staged chord pacing + automatic focus/IME restore + LIFO `InputReleaseGuard`.
+  - **Tier 1 (COM UIA)**: streaming BFS `ui_tree` (returns partial results cleanly on soft timeout, cached batch COM traversal with safe `RuntimeId` fallback), `ui_invoke`, `ui_set_value` — `AutoSetFocus=false`, focus-free and IME-immune.
+  - **Tier 2 (Win32 Background — Default)**: `win_click` (with `WM_*BUTTONDBLCLK` double-click and optional `modifiers`), `click_text` (1-step OCR locate + click), `win_mouse` (`move`/`down`/`up` with turn-end auto-release), `win_drag` (with optional `modifiers`), `win_scroll`, `win_type` (or atomic private clipboard `paste=True` hidden from `Win+V` history), and single-key `win_press` work behind covering windows without stealing foreground focus; optional `verify_region` (accepting `view=p` preview coords) verifies effect and auto-falls back to Tier 3 only when needed.
+  - **Tier 3 (Foreground Fallback)**: turn-scoped focus lease + cross-process Windows named mutex (`Local\win-computer-use-tier3-input`, crash-safe `WAIT_ABANDONED` recovery), user focus-switch detection (`foreground_lost`), staged chord pacing, smart focus/IME restore, and LIFO `InputReleaseGuard`.
 - **In-Memory 1:1 DPI Vision & Offline OCR**:
-  - PerMonitorV2 `PrintWindow` → `Windows.Graphics.Capture (WGC)` → `BitBlt` background capture chain, UIPI elevation (`elevated`) and popup ownership (`owner_hwnd`) metadata, local pixel/diff/color-cluster analysis, offline Windows WinRT OCR with CJK whitespace cleanup, compact JPEG previews via `snap()` / `img_for_ai()` (lossless PNG via `img_save` or `.png` paths) with automatic `view=` inverse coordinate mapping.
-- **Stateless `Esc` Emergency Stop & Status Overlay**:
-  - Physical `Esc` during active execution immediately aborts, releases held inputs, restores focus/IME, cancels queued calls, and returns `user_aborted` with zero modal popups and zero sticky locks.
+  - PerMonitorV2 `PrintWindow` → `Windows.Graphics.Capture (WGC)` → `BitBlt` background capture chain, noise-filtered `popups` tracking (`snap` & input actions), UIPI elevation (`elevated`) and popup ownership (`owner_hwnd`) metadata, local pixel/diff/color-cluster analysis, offline Windows WinRT OCR with CJK whitespace cleanup + phrase-level `find_text` (multi-word & CJK) + `wait_for_change(stable_ms=...)`, compact JPEG previews via `snap()` / `img_for_ai()` with same-turn duplicate dedup and automatic `view=` inverse coordinate mapping.
+- **Stateless `Esc` Emergency Stop & Multi-Monitor Per-DPI Status Overlay**:
+  - Physical `Esc` during active execution immediately aborts, cancels active drags, releases held inputs, restores focus/IME, cancels queued calls, and returns `user_aborted` with zero modal popups and zero sticky locks; click-through capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) status borders and capsules render across every active monitor at its native DPI (`--preview-overlay [SECS]`).
 - **Self-Contained Universal MCP Protocol**:
   - Supports MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (both newline-delimited and `Content-Length` stdio framing).
   - Ships self-contained `initialize.instructions`, standard MCP tool `annotations` (`readOnlyHint` / `destructiveHint`), embedded guide resource (`computer-use://guide` via `resources/list` & `resources/read`), `prompts/list`, and in-sandbox `help()` / `help("fn")`.
@@ -110,14 +110,14 @@ Any client supporting `.agents/skills/` can optionally copy [`plugin/skills/comp
 
 ---
 
-## Sandbox Host Functions (25 Total)
+## Sandbox Host Functions (28 Total)
 
 | Group | Functions |
 |---|---|
 | **Window & Launch** | `win_list`, `win_info`, `win_children`, `win_focus`, `wait_for_window`, `app_launch` |
-| **Capture & Vision** | `snap`, `win_capture`, `img_save`, `img_for_ai`, `img_pixel`, `img_diff`, `img_find_color`, `img_ocr`, `wait_for_change` |
+| **Capture & Vision** | `snap`, `win_capture`, `img_save`, `img_for_ai`, `img_pixel`, `img_diff`, `img_find_color`, `img_ocr`, `find_text`, `wait_for_change` |
 | **UIA (Tier 1)** | `ui_tree`, `ui_invoke`, `ui_set_value` |
-| **Input (Tier 2 / 3)** | `win_click`, `win_drag`, `win_scroll`, `win_press`, `win_type` |
+| **Input (Tier 2 / 3)** | `win_click`, `click_text`, `win_mouse`, `win_drag`, `win_scroll`, `win_press`, `win_type` |
 | **System** | `sys_paths`, `help` |
 
 ---

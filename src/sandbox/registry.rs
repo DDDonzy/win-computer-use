@@ -20,6 +20,7 @@ pub enum HostFunction {
     ImgDiff,
     ImgFindColor,
     ImgOcr,
+    FindText,
     WaitForChange,
     // Tier 1 UIA
     UiTree,
@@ -27,6 +28,8 @@ pub enum HostFunction {
     UiSetValue,
     // Tier 2/3 Input
     WinClick,
+    ClickText,
+    WinMouse,
     WinDrag,
     WinScroll,
     WinPress,
@@ -56,6 +59,8 @@ impl HostFunction {
                 | Self::UiInvoke
                 | Self::UiSetValue
                 | Self::WinClick
+                | Self::ClickText
+                | Self::WinMouse
                 | Self::WinDrag
                 | Self::WinScroll
                 | Self::WinPress
@@ -67,6 +72,7 @@ impl HostFunction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamType {
     Hwnd,
+    Target,
     Str,
     Bool,
     I32,
@@ -84,6 +90,7 @@ impl ParamType {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Hwnd => "hwnd",
+            Self::Target => "hwnd|img_id",
             Self::Str => "str",
             Self::Bool => "bool",
             Self::I32 => "i32",
@@ -253,8 +260,14 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Optional exact process ID filter.",
             ),
+            opt(
+                "minimal",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "If True, return compact {hwnd, hwnd_hex, title, class_name, rect, foreground, elevated?, owner_hwnd?} dicts.",
+            ),
         ],
-        returns: "list[{hwnd, hwnd_hex, pid, title, class_name, process_name, rect:{x,y,w,h}, client_rect:{x,y,w,h}, dpi, visible, minimized, foreground, elevated?, owner_hwnd?, ...}]",
+        returns: "list[{hwnd, hwnd_hex, title, class_name, rect:{x,y,w,h}, foreground, ...}]",
     },
     HostFnSpec {
         func: HostFunction::WinInfo,
@@ -727,8 +740,65 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::U64(60),
                 "Polling interval in milliseconds (clamped 25..=500).",
             ),
+            opt(
+                "stable_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional stability window in ms after change (use min_pixels=0 to wait purely for stability).",
+            ),
         ],
-        returns: "{changed, img_id, elapsed_ms, diff:{changed_ratio, changed_pixels, total_pixels, mean_delta, bbox:[x,y,w,h] | None}}",
+        returns: "{changed, stable?, img_id, elapsed_ms, diff:{changed_ratio, changed_pixels, total_pixels, mean_delta, bbox:[x,y,w,h] | None}}",
+    },
+    HostFnSpec {
+        func: HostFunction::FindText,
+        name: "find_text",
+        group: "vision",
+        summary: "Find phrase matches via offline WinRT OCR in window-local physical coordinates (supports multi-word phrases, CJK, and optional polling timeout).",
+        params: &[
+            req(
+                "target",
+                ParamType::Target,
+                "Window HWND (captures live) or existing img_id / preview dict.",
+            ),
+            req("text", ParamType::Str, "Target text phrase to match."),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional ROI [x, y, w, h] (in preview coords when view is supplied).",
+            ),
+            opt(
+                "lang",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional BCP-47 OCR language tag.",
+            ),
+            opt(
+                "exact",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "Require exact phrase match rather than substring match.",
+            ),
+            opt(
+                "timeout_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional wait timeout in ms when target is an HWND (0 = single check).",
+            ),
+            opt(
+                "poll_ms",
+                ParamType::U64,
+                DefaultValue::U64(100),
+                "Polling interval in ms when timeout_ms > 0 (clamped 40..=500).",
+            ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional preview dict/view_id to interpret region in preview coords.",
+            ),
+        ],
+        returns: "{matches:list[{text, bbox:[x,y,w,h], center:[cx,cy]}], coord_space:'window_physical', timed_out?}",
     },
     // Tier 1 UIA
     HostFnSpec {
@@ -767,6 +837,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::StrList,
                 DefaultValue::None,
                 "Optional list of exact UIA control_type names to collect (e.g. ['Edit', 'Button']).",
+            ),
+            opt(
+                "timeout_ms",
+                ParamType::U64,
+                DefaultValue::U64(3_500),
+                "Soft BFS traversal budget in ms; returns partial collected nodes with diagnostic notice on timeout.",
             ),
         ],
         returns: "list[{ref_id, name, control_type, rect:{x,y,w,h}, enabled, depth, automation_id?, class_name?, patterns?, value?}]",
@@ -924,8 +1000,157 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::U64(0),
                 "Optional post-action settle delay in ms (cancellable).",
             ),
+            opt(
+                "modifiers",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional held modifier keys during click as string or list (e.g. 'ctrl', 'ctrl+shift', ['ctrl', 'shift']); auto-escalates in mode='auto'.",
+            ),
         ],
-        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?, verified?, changed_pixels?}",
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms?, x?, y?, detail?, verified?, changed_pixels?, popups?}",
+    },
+    HostFnSpec {
+        func: HostFunction::ClickText,
+        name: "click_text",
+        group: "input",
+        summary: "Locate a text phrase via offline OCR and click its window-local physical center in one step.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req(
+                "text",
+                ParamType::Str,
+                "Target text phrase to find and click.",
+            ),
+            opt(
+                "region",
+                ParamType::Rect,
+                DefaultValue::None,
+                "Optional ROI [x, y, w, h] (in preview coords when view is supplied).",
+            ),
+            opt(
+                "button",
+                ParamType::Str,
+                DefaultValue::Str("left"),
+                "Mouse button: 'left', 'right', or 'middle'.",
+            ),
+            opt(
+                "clicks",
+                ParamType::U32,
+                DefaultValue::U32(1),
+                "Number of clicks (0 = hover only).",
+            ),
+            opt(
+                "index",
+                ParamType::Usize,
+                DefaultValue::Usize(0),
+                "Zero-based match index when multiple matches exist.",
+            ),
+            opt(
+                "mode",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Input tier: 'auto' (default), 'background', or 'foreground'.",
+            ),
+            opt(
+                "modifiers",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional held modifier keys as string or list (e.g. 'ctrl', ['ctrl', 'shift']).",
+            ),
+            opt(
+                "lang",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional BCP-47 OCR language tag.",
+            ),
+            opt(
+                "exact",
+                ParamType::Bool,
+                DefaultValue::Bool(false),
+                "Require exact phrase match rather than substring match.",
+            ),
+            opt(
+                "timeout_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional wait timeout in ms until text appears.",
+            ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-click settle delay in ms.",
+            ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional preview dict/view_id to interpret region in preview coords.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, x, y, matched_text, matched_bbox, popups?, ...}",
+    },
+    HostFnSpec {
+        func: HostFunction::WinMouse,
+        name: "win_mouse",
+        group: "input",
+        summary: "Turn-scoped mouse move/hover, button down, or button up (all held buttons/modifiers auto-release at end of computer_exec).",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req(
+                "x",
+                ParamType::F64,
+                "Window-local X (or preview X when view is supplied).",
+            ),
+            req(
+                "y",
+                ParamType::F64,
+                "Window-local Y (or preview Y when view is supplied).",
+            ),
+            opt(
+                "action",
+                ParamType::Str,
+                DefaultValue::Str("move"),
+                "Mouse action: 'move' (hover or drag-move), 'down', or 'up'.",
+            ),
+            opt(
+                "button",
+                ParamType::Str,
+                DefaultValue::Str("left"),
+                "Mouse button for down/up: 'left', 'right', or 'middle'.",
+            ),
+            opt(
+                "mode",
+                ParamType::Str,
+                DefaultValue::Str("auto"),
+                "Input tier: 'auto', 'background', or 'foreground'.",
+            ),
+            opt(
+                "view",
+                ParamType::Str,
+                DefaultValue::None,
+                "Preview dict or view_id from snap/img_for_ai for inverse mapping.",
+            ),
+            opt(
+                "modifiers",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional held modifier keys on 'down' as string or list.",
+            ),
+            opt(
+                "expected_title",
+                ParamType::Str,
+                DefaultValue::None,
+                "Optional target window title substring guardrail.",
+            ),
+            opt(
+                "wait_ms",
+                ParamType::U64,
+                DefaultValue::U64(0),
+                "Optional post-action settle delay in ms.",
+            ),
+        ],
+        returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms?, x?, y?, detail?}",
     },
     HostFnSpec {
         func: HostFunction::WinDrag,
@@ -1166,8 +1391,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn host_function_registry_covers_all_25_specs_and_invariants() {
-        assert_eq!(HOST_FUNCTIONS.len(), 25);
+    fn host_function_registry_covers_all_28_specs_and_invariants() {
+        assert_eq!(HOST_FUNCTIONS.len(), 28);
 
         let mut seen_names = HashSet::new();
         for spec in HOST_FUNCTIONS {

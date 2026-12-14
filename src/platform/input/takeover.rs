@@ -1,16 +1,26 @@
+use crate::config::{MAX_FOCUS_LEASE_IDLE_MS, MAX_MOUSE_HOLD_MS, TIER3_MUTEX_NAME};
 use crate::error::{AppError, AppResult};
-use crate::platform::window::{get_ime_open, set_ime_open};
+use crate::platform::input::keys::make_key_input;
+use crate::platform::input::release_guard::{HeldInputEntry, InputReleaseGuard};
+use crate::platform::window::{get_ime_open, hwnd_from_isize, set_ime_open, window_pid};
 use crate::types::{CancelToken, format_hwnd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, INPUT, SendInput, VK_ESCAPE};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
-    GetWindowThreadProcessId, HWND_TOP, IsWindow, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowPos, SwitchToThisWindow,
+    GetWindowThreadProcessId, HWND_TOP, IsWindow, PostMessageW, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, SwitchToThisWindow, WM_KEYDOWN, WM_KEYUP,
 };
+use windows::core::HSTRING;
 
 static EMERGENCY_STOP: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_ESC_DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -277,24 +287,135 @@ pub(crate) fn attach_and_focus_window(target: HWND) -> AppResult<()> {
     ))
 }
 
-/// RAII guard for Tier 3 Fast Foreground Takeover: brings `target` to foreground,
-/// optionally disables IME, and restores prior foreground window & IME state via `finish()`
-/// (with `Drop` as a panic/early-return safety net).
+/// Cross-process Windows named mutex guard serializing Tier 3 foreground input across
+/// concurrent `win-computer-use` instances. Recovering from `WAIT_ABANDONED` ensures a crashed
+/// sibling process never deadlocks foreground input.
+#[derive(Debug)]
+pub struct Tier3ProcessMutex {
+    handle: HANDLE,
+    recovered_abandoned: bool,
+}
+
+unsafe impl Send for Tier3ProcessMutex {}
+
+impl Tier3ProcessMutex {
+    pub fn acquire(deadline: Option<Instant>, cancel: Option<&CancelToken>) -> AppResult<Self> {
+        Self::acquire_named(TIER3_MUTEX_NAME, 3_000, deadline, cancel)
+    }
+
+    pub fn acquire_named(
+        name: &str,
+        default_wait_ms: u64,
+        deadline: Option<Instant>,
+        cancel: Option<&CancelToken>,
+    ) -> AppResult<Self> {
+        let wide_name = HSTRING::from(name);
+        let handle = unsafe { CreateMutexW(None, false, &wide_name) }
+            .map_err(|e| AppError::win32(format!("CreateMutexW('{name}') failed: {e}")))?;
+        let wait_until = match deadline {
+            Some(d) => d.min(Instant::now() + Duration::from_millis(default_wait_ms)),
+            None => Instant::now() + Duration::from_millis(default_wait_ms),
+        };
+        loop {
+            if let Err(err) = ensure_not_stopped_with_cancel(deadline, cancel) {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(err);
+            }
+            let now = Instant::now();
+            let rem_ms = wait_until
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(25) as u32;
+            let wait_res = unsafe { WaitForSingleObject(handle, rem_ms) };
+            if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+                return Ok(Self {
+                    handle,
+                    recovered_abandoned: wait_res == WAIT_ABANDONED,
+                });
+            }
+            if wait_res != WAIT_TIMEOUT {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(AppError::win32(format!(
+                    "WaitForSingleObject('{name}') failed with code 0x{:08x}",
+                    wait_res.0
+                )));
+            }
+            if Instant::now() >= wait_until {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(AppError::guardrail(
+                    "desktop_input_busy",
+                    "Another win-computer-use instance currently holds foreground desktop input",
+                ));
+            }
+        }
+    }
+
+    pub fn recovered_abandoned(&self) -> bool {
+        self.recovered_abandoned
+    }
+}
+
+impl Drop for Tier3ProcessMutex {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = ReleaseMutex(self.handle);
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = HANDLE::default();
+        }
+    }
+}
+
+fn foreground_still_belongs_to(target: HWND, target_pid: u32) -> bool {
+    let curr = unsafe { GetForegroundWindow() };
+    if curr.is_invalid() {
+        return false;
+    }
+    if curr == target {
+        return true;
+    }
+    target_pid != 0 && window_pid(curr.0 as isize) == target_pid
+}
+
+/// RAII guard for Tier 3 Fast Foreground Takeover: serializes via cross-process named mutex,
+/// brings `target` to foreground, optionally disables IME, and restores prior foreground window
+/// (only if the user has not switched away) & IME state via `finish()`.
 pub(crate) struct TakeoverGuard {
     target: HWND,
+    target_pid: u32,
     prev_fg: HWND,
     prev_ime: Option<bool>,
     ime_modified: bool,
     switched_to_takeover: bool,
     started: Instant,
     finished: bool,
+    _mutex: Option<Tier3ProcessMutex>,
 }
 
 impl TakeoverGuard {
+    #[allow(dead_code)]
     pub(crate) fn enter(target: HWND, force_ime_off: bool) -> AppResult<Self> {
+        Self::enter_with_context(target, force_ime_off, None, None)
+    }
+
+    pub(crate) fn enter_with_context(
+        target: HWND,
+        force_ime_off: bool,
+        deadline: Option<Instant>,
+        cancel: Option<&CancelToken>,
+    ) -> AppResult<Self> {
         let started = Instant::now();
+        let mutex = Tier3ProcessMutex::acquire(deadline, cancel)?;
         let prev_fg = unsafe { GetForegroundWindow() };
         let prev_ime = get_ime_open(target);
+        let target_pid = window_pid(target.0 as isize);
 
         attach_and_focus_window(target)?;
 
@@ -314,12 +435,14 @@ impl TakeoverGuard {
 
         Ok(Self {
             target,
+            target_pid,
             prev_fg,
             prev_ime,
             ime_modified,
             switched_to_takeover,
             started,
             finished: false,
+            _mutex: Some(mutex),
         })
     }
 
@@ -333,22 +456,27 @@ impl TakeoverGuard {
 
     pub(crate) fn finish(mut self) -> Vec<String> {
         self.finished = true;
-        self.restore_with(
+        let errs = self.restore_with(
             set_ime_open,
             |hwnd| unsafe { !hwnd.is_invalid() && IsWindow(Some(hwnd)).as_bool() },
+            foreground_still_belongs_to,
             attach_and_focus_window,
-        )
+        );
+        self._mutex = None;
+        errs
     }
 
-    fn restore_with<FIme, FValid, FFocus>(
+    fn restore_with<FIme, FValid, FStillOurs, FFocus>(
         &self,
         set_ime: FIme,
         is_valid_win: FValid,
+        still_ours: FStillOurs,
         focus_win: FFocus,
     ) -> Vec<String>
     where
         FIme: FnOnce(HWND, bool) -> bool,
         FValid: FnOnce(HWND) -> bool,
+        FStillOurs: FnOnce(HWND, u32) -> bool,
         FFocus: FnOnce(HWND) -> AppResult<()>,
     {
         let mut errors = Vec::new();
@@ -361,8 +489,10 @@ impl TakeoverGuard {
                 format_hwnd(self.target.0 as isize)
             ));
         }
+        // Only restore prior foreground if the user has NOT manually switched away to another app.
         if !self.prev_fg.is_invalid()
             && self.prev_fg != self.target
+            && still_ours(self.target, self.target_pid)
             && is_valid_win(self.prev_fg)
             && let Err(err) = focus_win(self.prev_fg)
         {
@@ -395,8 +525,303 @@ impl Drop for TakeoverGuard {
             let _ = self.restore_with(
                 set_ime_open,
                 |hwnd| unsafe { !hwnd.is_invalid() && IsWindow(Some(hwnd)).as_bool() },
+                foreground_still_belongs_to,
                 attach_and_focus_window,
             );
+            self._mutex = None;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TurnCleanupReport {
+    pub cleanup_errors: Vec<String>,
+    pub auto_released: Vec<String>,
+    pub cancel_unclean: bool,
+}
+
+struct ActiveFocusLease {
+    guard: TakeoverGuard,
+    last_used: Instant,
+}
+
+/// Turn-scoped input & foreground lease bound to a single `computer_exec` call.
+///
+/// Guarantees:
+/// - Cross-process `Tier3ProcessMutex` stays locked for the exact lifetime of the foreground lease.
+/// - Consecutive Tier 3 actions on the same app/popup keep focus without closing open popup menus.
+/// - External user focus switch ends the lease cleanly with `foreground_lost` (never fights user).
+/// - Idle lease expires after `MAX_FOCUS_LEASE_IDLE_MS` (5s) and before long non-input waits.
+/// - Any `win_mouse(down)` button/modifier hold is capped at `MAX_MOUSE_HOLD_MS` (10s) and
+///   100% auto-released at turn exit (sending suppressed `Esc` first on abnormal abort).
+pub struct TurnInputLease {
+    held_inputs: InputReleaseGuard,
+    mouse_hold_started: Option<Instant>,
+    mouse_hold_target_hwnd: Option<isize>,
+    active_focus: Option<ActiveFocusLease>,
+}
+
+impl Default for TurnInputLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TurnInputLease {
+    pub fn new() -> Self {
+        Self {
+            held_inputs: InputReleaseGuard::new(),
+            mouse_hold_started: None,
+            mouse_hold_target_hwnd: None,
+            active_focus: None,
+        }
+    }
+
+    pub fn held_inputs_mut(&mut self) -> &mut InputReleaseGuard {
+        &mut self.held_inputs
+    }
+
+    pub fn held_inputs(&self) -> &InputReleaseGuard {
+        &self.held_inputs
+    }
+
+    pub fn has_held_mouse(&self) -> bool {
+        self.held_inputs.has_held_mouse()
+    }
+
+    pub fn mark_mouse_hold_started(&mut self, hwnd: isize) {
+        if self.mouse_hold_started.is_none() {
+            self.mouse_hold_started = Some(Instant::now());
+        }
+        self.mouse_hold_target_hwnd = Some(hwnd);
+    }
+
+    pub fn clear_mouse_hold_if_none(&mut self) {
+        if !self.held_inputs.has_held_mouse() {
+            self.mouse_hold_started = None;
+            self.mouse_hold_target_hwnd = None;
+        }
+    }
+
+    pub fn check_mouse_hold_timeout(&mut self, cleanup_sink: &mut Vec<String>) -> AppResult<()> {
+        if let Some(started) = self.mouse_hold_started
+            && self.held_inputs.has_held_mouse()
+            && started.elapsed() >= Duration::from_millis(MAX_MOUSE_HOLD_MS)
+        {
+            let report = self.release_held_inputs_with_cancel(true);
+            cleanup_sink.extend(report.cleanup_errors);
+            return Err(AppError::timeout(format!(
+                "win_mouse held input exceeded {}ms safety limit and was auto-released",
+                MAX_MOUSE_HOLD_MS
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn release_focus_if_idle(&mut self, cleanup_sink: &mut Vec<String>) {
+        if self.has_held_mouse() {
+            return;
+        }
+        let expired = self.active_focus.as_ref().is_some_and(|l| {
+            l.last_used.elapsed() >= Duration::from_millis(MAX_FOCUS_LEASE_IDLE_MS)
+        });
+        if expired {
+            self.release_focus_lease(cleanup_sink);
+        }
+    }
+
+    pub fn release_focus_before_long_wait(&mut self, cleanup_sink: &mut Vec<String>) {
+        if !self.has_held_mouse() {
+            self.release_focus_lease(cleanup_sink);
+        }
+    }
+
+    pub fn release_focus_lease(&mut self, cleanup_sink: &mut Vec<String>) {
+        if let Some(lease) = self.active_focus.take() {
+            cleanup_sink.extend(lease.guard.finish());
+        }
+    }
+
+    /// Acquires or extends the turn-scoped foreground lease + cross-process mutex for `target`.
+    /// Returns `(switched_foreground, lease_elapsed_ms)` on success.
+    pub(crate) fn acquire_or_extend_foreground(
+        &mut self,
+        target: HWND,
+        force_ime_off: bool,
+        deadline: Option<Instant>,
+        cancel: Option<&CancelToken>,
+        cleanup_sink: &mut Vec<String>,
+    ) -> AppResult<bool> {
+        self.release_focus_if_idle(cleanup_sink);
+        let new_pid = window_pid(target.0 as isize);
+
+        if let Some(ref mut lease) = self.active_focus {
+            // Detect whether the user manually switched foreground away from our leased app.
+            if !foreground_still_belongs_to(lease.guard.target, lease.guard.target_pid) {
+                let ended = self.active_focus.take().unwrap();
+                cleanup_sink.extend(ended.guard.finish());
+                return Err(AppError::guardrail(
+                    "foreground_lost",
+                    format!(
+                        "Foreground focus was switched away from leased window {}; lease ended so user focus is not stolen",
+                        format_hwnd(target.0 as isize)
+                    ),
+                ));
+            }
+
+            let same_app = lease.guard.target == target
+                || (lease.guard.target_pid != 0 && lease.guard.target_pid == new_pid);
+            if same_app {
+                if lease.guard.target != target {
+                    // Switching to a sibling dialog/popup of the same app while keeping prev_fg & mutex.
+                    let _ = attach_and_focus_window(target);
+                }
+                if force_ime_off && !lease.guard.ime_modified && get_ime_open(target) != Some(false)
+                {
+                    let _ = set_ime_open(target, false);
+                }
+                lease.last_used = Instant::now();
+                return Ok(false);
+            }
+
+            // Switching to a different application: cleanly release old lease first.
+            let ended = self.active_focus.take().unwrap();
+            cleanup_sink.extend(ended.guard.finish());
+        }
+
+        let guard = TakeoverGuard::enter_with_context(target, force_ime_off, deadline, cancel)?;
+        let switched = guard.switched_foreground();
+        self.active_focus = Some(ActiveFocusLease {
+            guard,
+            last_used: Instant::now(),
+        });
+        Ok(switched)
+    }
+
+    fn send_cancel_escape_before_release(&self) {
+        let Some(entry) = self.held_inputs.last_held_mouse() else {
+            return;
+        };
+        let _esc_guard = EscSuppressionGuard::enter();
+        match entry {
+            HeldInputEntry::Tier3Mouse { .. } => {
+                let _ = dispatch_send_input(&[
+                    make_key_input(VK_ESCAPE, false),
+                    make_key_input(VK_ESCAPE, true),
+                ]);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            HeldInputEntry::Tier2Mouse { hwnd, .. } => {
+                let target_h = hwnd_from_isize(self.mouse_hold_target_hwnd.unwrap_or(hwnd));
+                let scan = unsafe { MapVirtualKeyW(VK_ESCAPE.0 as u32, MAPVK_VK_TO_VSC) & 0xFF };
+                let down_lp = LPARAM((1u32 | (scan << 16)) as i32 as isize);
+                let up_lp = LPARAM((1u32 | (scan << 16) | (1 << 30) | (1 << 31)) as i32 as isize);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(target_h),
+                        WM_KEYDOWN,
+                        WPARAM(VK_ESCAPE.0 as usize),
+                        down_lp,
+                    );
+                    let _ = PostMessageW(
+                        Some(target_h),
+                        WM_KEYUP,
+                        WPARAM(VK_ESCAPE.0 as usize),
+                        up_lp,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn release_held_inputs_with_cancel(&mut self, abnormal: bool) -> TurnCleanupReport {
+        let mut report = TurnCleanupReport::default();
+        if !self.held_inputs.is_empty() {
+            report.auto_released = self.held_inputs.held_labels();
+            if abnormal && self.held_inputs.has_held_mouse() {
+                report.cancel_unclean = true;
+                self.send_cancel_escape_before_release();
+            }
+            report.cleanup_errors.extend(self.held_inputs.release_all());
+        }
+        self.mouse_hold_started = None;
+        self.mouse_hold_target_hwnd = None;
+        report
+    }
+
+    /// Finalizes the turn: auto-releases any held mouse/modifier inputs (sending suppressed `Esc`
+    /// first on abnormal abort) and releases any active foreground lease + cross-process mutex.
+    pub fn finish_turn(&mut self, abnormal: bool) -> TurnCleanupReport {
+        let mut report = self.release_held_inputs_with_cancel(abnormal);
+        self.release_focus_lease(&mut report.cleanup_errors);
+        report
+    }
+}
+
+impl Drop for TurnInputLease {
+    fn drop(&mut self) {
+        let _ = self.finish_turn(true);
+    }
+}
+
+pub(crate) enum ForegroundSession {
+    Standalone(TakeoverGuard),
+    Leased {
+        started: Instant,
+        switched_foreground: bool,
+    },
+}
+
+impl ForegroundSession {
+    pub(crate) fn enter(
+        target: HWND,
+        force_ime_off: bool,
+        deadline: Option<Instant>,
+        cancel: Option<&CancelToken>,
+        lease: Option<&mut TurnInputLease>,
+        cleanup_sink: &mut Vec<String>,
+    ) -> AppResult<Self> {
+        if let Some(turn_lease) = lease {
+            let started = Instant::now();
+            let switched = turn_lease.acquire_or_extend_foreground(
+                target,
+                force_ime_off,
+                deadline,
+                cancel,
+                cleanup_sink,
+            )?;
+            Ok(Self::Leased {
+                started,
+                switched_foreground: switched,
+            })
+        } else {
+            let guard = TakeoverGuard::enter_with_context(target, force_ime_off, deadline, cancel)?;
+            Ok(Self::Standalone(guard))
+        }
+    }
+
+    pub(crate) fn switched_foreground(&self) -> bool {
+        match self {
+            Self::Standalone(g) => g.switched_foreground(),
+            Self::Leased {
+                switched_foreground,
+                ..
+            } => *switched_foreground,
+        }
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        match self {
+            Self::Standalone(g) => g.elapsed_ms(),
+            Self::Leased { started, .. } => started.elapsed().as_millis() as u64,
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<String> {
+        match self {
+            Self::Standalone(g) => g.finish(),
+            Self::Leased { .. } => Vec::new(),
         }
     }
 }
@@ -466,12 +891,14 @@ mod tests {
         // Case 1: ime_modified == false -> set_ime MUST NOT be called; focus error is recorded.
         let mut guard1 = TakeoverGuard {
             target,
+            target_pid: 42,
             prev_fg,
             prev_ime: Some(false),
             ime_modified: false,
             switched_to_takeover: false,
             started: Instant::now(),
             finished: true, // prevent Drop from running Win32 restore on dummy HWNDs
+            _mutex: None,
         };
         let mut ime_called = false;
         let errs1 = guard1.restore_with(
@@ -480,6 +907,7 @@ mod tests {
                 false
             },
             |_| true,
+            |_, _| true,
             |_| Err(AppError::guardrail("foreground_lock_failed", "locked")),
         );
         assert!(
@@ -498,11 +926,76 @@ mod tests {
                 false
             },
             |_| true,
+            |_, _| true,
             |_| Err(AppError::guardrail("foreground_lock_failed", "locked")),
         );
         assert!(ime_called);
         assert_eq!(errs2.len(), 2);
         assert!(errs2[0].contains("Failed to restore IME state"));
         assert!(errs2[1].contains("Failed to restore prior foreground window"));
+
+        // Case 3: User switched away to another app (still_ours == false) -> focus MUST NOT be restored.
+        let mut focus_called = false;
+        guard1.ime_modified = false;
+        let errs3 = guard1.restore_with(
+            |_, _| true,
+            |_| true,
+            |_, _| false,
+            |_| {
+                focus_called = true;
+                Ok(())
+            },
+        );
+        assert!(!focus_called, "Must not steal user's newly focused window");
+        assert!(errs3.is_empty());
+    }
+
+    #[test]
+    fn tier3_named_mutex_serializes_contenders_and_recovers_abandoned() {
+        let name = format!(
+            "Local\\wcu-test-mutex-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        );
+        let name_c1 = name.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        // Thread 1 acquires mutex and holds it until signaled.
+        let t1 = std::thread::spawn(move || {
+            let _m = Tier3ProcessMutex::acquire_named(&name_c1, 500, None, None).unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        // Main thread trying with short timeout gets desktop_input_busy.
+        let busy = Tier3ProcessMutex::acquire_named(&name, 80, None, None).unwrap_err();
+        assert_eq!(busy.code, "desktop_input_busy");
+
+        let _ = release_tx.send(());
+        t1.join().unwrap();
+
+        // Now mutex is free -> acquire succeeds.
+        let m2 = Tier3ProcessMutex::acquire_named(&name, 500, None, None).unwrap();
+        assert!(!m2.recovered_abandoned());
+        drop(m2);
+
+        // Simulate crashed/abandoned owner (acquire raw Win32 handle on worker thread and exit without ReleaseMutex).
+        let name_c2 = name.clone();
+        let t2 = std::thread::spawn(move || {
+            let wide = HSTRING::from(name_c2.as_str());
+            let h = unsafe { CreateMutexW(None, false, &wide).unwrap() };
+            let r = unsafe { WaitForSingleObject(h, 500) };
+            assert_eq!(r, WAIT_OBJECT_0);
+            // Intentionally leak handle without ReleaseMutex so OS signals WAIT_ABANDONED when thread exits!
+        });
+        t2.join().unwrap();
+
+        let recovered = Tier3ProcessMutex::acquire_named(&name, 500, None, None).unwrap();
+        assert!(
+            recovered.recovered_abandoned(),
+            "Expected WAIT_ABANDONED recovery after owner thread died"
+        );
     }
 }

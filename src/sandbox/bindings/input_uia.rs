@@ -1,19 +1,41 @@
 use crate::error::{AppError, AppResult};
 use crate::platform::{
     capture,
-    input::{self, InputMode},
+    input::{self, InputMode, TurnInputLease},
     uia::UiaClient,
+    window::{diff_new_popups, list_popups_for_window},
 };
-use crate::sandbox::args::ArgExtractor;
+use crate::sandbox::args::{ArgExtractor, TargetHandle};
 use crate::sandbox::bindings::{
-    EscGuard, resolve_point_with_view, system::sleep_bounded_checking_esc,
+    EscGuard, capture_vision::find_text_on_target, resolve_point_with_view,
+    system::sleep_bounded_checking_esc,
 };
-use crate::sandbox::bridge::serialize_to_json;
+use crate::sandbox::bridge::{SharedStdoutBuffer, serialize_to_json};
 use crate::sandbox::registry::HostFunction;
 use crate::types::{ActionResult, CancelToken, ExecutionState, Rect, Telemetry};
-use crate::vision::{self, ops::resolve_region, store::ViewRegistry};
+use crate::vision::{
+    self,
+    ops::resolve_region,
+    store::{ImageRegistry, ViewRegistry},
+};
 use serde_json::Value;
 use std::time::{Duration, Instant};
+
+fn resolve_verify_region_with_view(
+    views: &ViewRegistry,
+    view_id: Option<&str>,
+    hwnd: isize,
+    verify_region: Option<Rect>,
+) -> AppResult<Option<Rect>> {
+    match (verify_region, view_id) {
+        (Some(r), Some(vid)) => Ok(Some(views.view_rect_to_physical(
+            vid,
+            Some(hwnd),
+            Some(r),
+        )?)),
+        (other, _) => Ok(other),
+    }
+}
 
 const VERIFY_POLL_MAX_MS: u64 = 350;
 const VERIFY_POLL_SLICE_MS: u64 = 50;
@@ -169,6 +191,9 @@ pub(crate) fn dispatch(
     allow_screen_fallback: bool,
     telemetry: &mut Telemetry,
     exec_state: &mut ExecutionState,
+    turn_lease: &mut TurnInputLease,
+    stdout_buf: &SharedStdoutBuffer,
+    images: &mut ImageRegistry,
     views: &ViewRegistry,
     uia: &UiaClient,
 ) -> AppResult<Value> {
@@ -180,18 +205,29 @@ pub(crate) fn dispatch(
             let filter = ext.opt_str("filter")?;
             let interactive_only = ext.default_bool("interactive_only")?;
             let control_types = ext.opt_str_list("control_types")?;
+            let tree_timeout_ms = ext.default_u64("timeout_ms")?;
             ext.finish()?;
-            let tree = uia.ui_tree_filtered_with_cancel(
+            turn_lease.release_focus_before_long_wait(&mut exec_state.cleanup_errors);
+            let outcome = uia.ui_tree_streaming_with_timeout(
                 hwnd,
                 max_depth,
                 max_nodes,
                 filter.as_deref(),
                 interactive_only,
                 control_types.as_deref(),
+                Some(tree_timeout_ms),
                 deadline,
                 cancel,
             )?;
-            serialize_to_json(&tree)
+            if outcome.truncated || outcome.timed_out {
+                stdout_buf.append_str(&format!(
+                    "[ui_tree] partial=true truncated={} timed_out={} nodes={}\n",
+                    outcome.truncated,
+                    outcome.timed_out,
+                    outcome.elements.len()
+                ));
+            }
+            serialize_to_json(&outcome.elements)
         }
         HostFunction::UiInvoke => {
             let hwnd = ext.req_hwnd("hwnd")?;
@@ -270,10 +306,18 @@ pub(crate) fn dispatch(
             let expected_title = ext.opt_str("expected_title")?;
             let verify_region = ext.opt_rect("verify_region")?;
             let wait_ms = ext.default_u64("wait_ms")?;
+            let modifiers = ext.opt_str_or_str_list("modifiers")?;
             ext.finish()?;
 
             let parsed_mode = input::parse_input_mode(&mode)?;
-            if no_foreground && parsed_mode == InputMode::Foreground {
+            let has_modifiers = match modifiers.as_deref() {
+                Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
+                None => false,
+            };
+            if no_foreground
+                && (parsed_mode == InputMode::Foreground
+                    || (parsed_mode == InputMode::Auto && has_modifiers))
+            {
                 return Err(AppError::guardrail(
                     "foreground_disabled",
                     "Foreground takeover mode is disabled because --no-foreground is active",
@@ -281,13 +325,16 @@ pub(crate) fn dispatch(
             }
             let [px, py] =
                 resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, parsed_mode)?;
+            let phys_verify =
+                resolve_verify_region_with_view(views, view.as_deref(), hwnd, verify_region)?;
             let baseline = capture_verify_baseline(
                 hwnd,
-                verify_region,
+                phys_verify,
                 allow_screen_fallback,
                 deadline,
                 cancel,
             )?;
+            let before_popups = list_popups_for_window(hwnd);
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
             let mut res = input::win_click_with_context(
@@ -297,9 +344,11 @@ pub(crate) fn dispatch(
                 &button,
                 clicks,
                 &mode,
+                modifiers.as_deref(),
                 expected_title.as_deref(),
                 Some(deadline),
                 Some(cancel),
+                Some(turn_lease),
                 &mut exec_state.cleanup_errors,
             )?;
             record_action_telemetry(telemetry, exec_state, &res);
@@ -323,9 +372,11 @@ pub(crate) fn dispatch(
                         &button,
                         clicks,
                         "foreground",
+                        modifiers.as_deref(),
                         expected_title.as_deref(),
                         Some(deadline),
                         Some(cancel),
+                        Some(turn_lease),
                         &mut exec_state.cleanup_errors,
                     )?;
                     record_action_telemetry(telemetry, exec_state, &res);
@@ -344,6 +395,154 @@ pub(crate) fn dispatch(
                 res.verified = Some(verified);
                 res.changed_pixels = Some(changed_px);
             }
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
+            res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
+            serialize_to_json(&res)
+        }
+        HostFunction::ClickText => {
+            let hwnd = ext.req_hwnd("hwnd")?;
+            let text = ext.req_str("text")?;
+            let region = ext.opt_rect("region")?;
+            let button = ext.default_str("button")?;
+            let clicks = ext.default_u32("clicks")?;
+            let index = ext.default_usize("index")?;
+            let mode = ext.default_str("mode")?;
+            let modifiers = ext.opt_str_or_str_list("modifiers")?;
+            let lang = ext.opt_str("lang")?;
+            let exact = ext.default_bool("exact")?;
+            let wait_timeout_ms = ext.default_u64("timeout_ms")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
+            let view = ext.opt_view_id("view")?;
+            ext.finish()?;
+
+            let parsed_mode = input::parse_input_mode(&mode)?;
+            let has_modifiers = match modifiers.as_deref() {
+                Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
+                None => false,
+            };
+            if no_foreground
+                && (parsed_mode == InputMode::Foreground
+                    || (parsed_mode == InputMode::Auto && has_modifiers))
+            {
+                return Err(AppError::guardrail(
+                    "foreground_disabled",
+                    "Foreground takeover mode is disabled because --no-foreground is active",
+                ));
+            }
+            let found = find_text_on_target(
+                TargetHandle::Hwnd(hwnd),
+                &text,
+                region,
+                lang.as_deref(),
+                exact,
+                wait_timeout_ms,
+                100,
+                view.as_deref(),
+                allow_screen_fallback,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard,
+                images,
+                views,
+            )?;
+            let Some(chosen) = found.matches.get(index) else {
+                let reason = if found.timed_out {
+                    format!(
+                        "click_text timed out after {wait_timeout_ms}ms waiting for '{text}' (found {} matches)",
+                        found.matches.len()
+                    )
+                } else {
+                    format!(
+                        "click_text could not find match index {index} for '{text}' (found {} matches)",
+                        found.matches.len()
+                    )
+                };
+                return Err(AppError::not_found(reason));
+            };
+            let [px, py] = chosen.center;
+            let before_popups = list_popups_for_window(hwnd);
+            esc_guard.check_not_aborted()?;
+            mark_effects_possible(exec_state);
+            let mut res = input::win_click_with_context(
+                hwnd,
+                px,
+                py,
+                &button,
+                clicks,
+                &mode,
+                modifiers.as_deref(),
+                None,
+                Some(deadline),
+                Some(cancel),
+                Some(turn_lease),
+                &mut exec_state.cleanup_errors,
+            )?;
+            record_action_telemetry(telemetry, exec_state, &res);
+            wait_post_action(
+                wait_ms,
+                deadline,
+                timeout_ms,
+                cancel,
+                esc_guard.esc_seq_at_start,
+            )?;
+            res.matched_text = Some(chosen.text.clone());
+            res.matched_bbox = Some(chosen.bbox);
+            res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
+            serialize_to_json(&res)
+        }
+        HostFunction::WinMouse => {
+            let hwnd = ext.req_hwnd("hwnd")?;
+            let x_f = ext.req_f64("x")?;
+            let y_f = ext.req_f64("y")?;
+            let action = ext.default_str("action")?;
+            let button = ext.default_str("button")?;
+            let mode = ext.default_str("mode")?;
+            let view = ext.opt_view_id("view")?;
+            let modifiers = ext.opt_str_or_str_list("modifiers")?;
+            let expected_title = ext.opt_str("expected_title")?;
+            let wait_ms = ext.default_u64("wait_ms")?;
+            ext.finish()?;
+
+            let parsed_mode = input::parse_input_mode(&mode)?;
+            let has_modifiers = match modifiers.as_deref() {
+                Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
+                None => false,
+            };
+            if no_foreground
+                && (parsed_mode == InputMode::Foreground
+                    || (parsed_mode == InputMode::Auto && has_modifiers))
+            {
+                return Err(AppError::guardrail(
+                    "foreground_disabled",
+                    "Foreground takeover mode is disabled because --no-foreground is active",
+                ));
+            }
+            let [px, py] =
+                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, parsed_mode)?;
+            esc_guard.check_not_aborted()?;
+            mark_effects_possible(exec_state);
+            let res = input::win_mouse_with_context(
+                hwnd,
+                px,
+                py,
+                &action,
+                &button,
+                &mode,
+                modifiers.as_deref(),
+                expected_title.as_deref(),
+                Some(deadline),
+                Some(cancel),
+                turn_lease,
+                &mut exec_state.cleanup_errors,
+            )?;
+            record_action_telemetry(telemetry, exec_state, &res);
             wait_post_action(
                 wait_ms,
                 deadline,
@@ -388,9 +587,11 @@ pub(crate) fn dispatch(
                 resolve_point_with_view(views, view.as_deref(), hwnd, x1_f, y1_f, parsed_mode)?;
             let [px2, py2] =
                 resolve_point_with_view(views, view.as_deref(), hwnd, x2_f, y2_f, parsed_mode)?;
+            let phys_verify =
+                resolve_verify_region_with_view(views, view.as_deref(), hwnd, verify_region)?;
             let baseline = capture_verify_baseline(
                 hwnd,
-                verify_region,
+                phys_verify,
                 allow_screen_fallback,
                 deadline,
                 cancel,
@@ -411,6 +612,7 @@ pub(crate) fn dispatch(
                 expected_title.as_deref(),
                 Some(deadline),
                 Some(cancel),
+                Some(turn_lease),
                 &mut exec_state.cleanup_errors,
             )?;
             record_action_telemetry(telemetry, exec_state, &res);
@@ -441,6 +643,7 @@ pub(crate) fn dispatch(
                         expected_title.as_deref(),
                         Some(deadline),
                         Some(cancel),
+                        Some(turn_lease),
                         &mut exec_state.cleanup_errors,
                     )?;
                     record_action_telemetry(telemetry, exec_state, &res);
@@ -501,6 +704,7 @@ pub(crate) fn dispatch(
                 expected_title.as_deref(),
                 Some(deadline),
                 Some(cancel),
+                Some(turn_lease),
                 &mut exec_state.cleanup_errors,
             )?;
             telemetry.actions_count += 1;
@@ -546,6 +750,7 @@ pub(crate) fn dispatch(
                 deadline,
                 cancel,
             )?;
+            let before_popups = list_popups_for_window(hwnd);
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
             let mut res = input::win_press_with_context(
@@ -556,6 +761,7 @@ pub(crate) fn dispatch(
                 expected_title.as_deref(),
                 Some(deadline),
                 Some(cancel),
+                Some(turn_lease),
                 &mut exec_state.cleanup_errors,
             )?;
             record_action_telemetry(telemetry, exec_state, &res);
@@ -580,6 +786,7 @@ pub(crate) fn dispatch(
                         expected_title.as_deref(),
                         Some(deadline),
                         Some(cancel),
+                        Some(turn_lease),
                         &mut exec_state.cleanup_errors,
                     )?;
                     record_action_telemetry(telemetry, exec_state, &res);
@@ -605,6 +812,7 @@ pub(crate) fn dispatch(
                 cancel,
                 esc_guard.esc_seq_at_start,
             )?;
+            res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
             serialize_to_json(&res)
         }
         HostFunction::WinType => {
@@ -637,6 +845,7 @@ pub(crate) fn dispatch(
                 expected_title.as_deref(),
                 Some(deadline),
                 Some(cancel),
+                Some(turn_lease),
                 &mut exec_state.cleanup_errors,
             )?;
             telemetry.actions_count += 1;

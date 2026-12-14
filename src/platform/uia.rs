@@ -1,6 +1,6 @@
 use crate::config::{
-    MAX_ORPHANED_UIA_READ_WORKERS, MAX_ORPHANED_WORKERS_PER_KIND, UIA_TRANSACTION_TIMEOUT_MS,
-    WORKER_OP_TIMEOUT_MS,
+    MAX_ORPHANED_UIA_READ_WORKERS, MAX_ORPHANED_WORKERS_PER_KIND, UIA_DEFAULT_SOFT_TIMEOUT_MS,
+    UIA_TRANSACTION_TIMEOUT_MS, WORKER_OP_TIMEOUT_MS,
 };
 use crate::error::{AppError, AppResult};
 use crate::platform::desktop::try_switch_thread_desktop_to_default;
@@ -9,7 +9,7 @@ use crate::platform::window::{
     hwnd_from_isize, isize_from_hwnd, matches_ci_substring, win_guard, win_info,
 };
 use crate::types::{ActionResult, CancelToken, Rect, UiaElement, format_hwnd};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -32,18 +32,33 @@ use windows::Win32::UI::Accessibility::{
     UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
     UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollBarControlTypeId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
-    UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
-    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
+    UIA_RuntimeIdPropertyId, UIA_ScrollBarControlTypeId, UIA_ScrollPatternId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_WindowControlTypeId,
 };
 use windows::core::{BSTR, HRESULT, Interface};
 
 const WAIT_SLICE: Duration = Duration::from_millis(25);
+const UIA_STREAM_BATCH_SIZE: usize = 16;
 const MAX_REPEATED_LIST_ITEMS_PER_PARENT: usize = 20;
 const MAX_REPEATED_LIST_ITEMS_INTERACTIVE: usize = 8;
+
+#[derive(Debug, Clone)]
+pub struct UiaTreeOutcome {
+    pub elements: Vec<UiaElement>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+enum UiaTreeStreamMsg {
+    Batch(Vec<UiaElement>),
+    Done { truncated: bool, timed_out: bool },
+    Err(AppError),
+}
 
 #[link(name = "oleaut32")]
 unsafe extern "system" {
@@ -80,7 +95,8 @@ enum UiaCommand {
         filter: Option<String>,
         interactive_only: bool,
         control_types: Option<Vec<String>>,
-        reply: mpsc::Sender<(u64, AppResult<Vec<UiaElement>>)>,
+        soft_budget: Duration,
+        stream_tx: mpsc::Sender<(u64, UiaTreeStreamMsg)>,
     },
     Invoke {
         gen_id: u64,
@@ -201,18 +217,21 @@ fn spawn_uia_sta_worker(active_orphaned: Arc<AtomicUsize>) -> AppResult<WorkerHa
                             filter,
                             interactive_only,
                             control_types,
-                            reply,
+                            soft_budget,
+                            stream_tx,
                         } => {
-                            let res = handle_ui_tree(
+                            handle_ui_tree_streaming(
                                 &uia,
+                                gen_id,
                                 hwnd,
                                 max_depth,
                                 max_nodes,
                                 filter.as_deref(),
                                 interactive_only,
                                 control_types.as_deref(),
+                                soft_budget,
+                                &stream_tx,
                             );
-                            let _ = reply.send((gen_id, res));
                         }
                         UiaCommand::Invoke {
                             gen_id,
@@ -505,8 +524,41 @@ impl UiaClient {
         deadline: Instant,
         cancel: &CancelToken,
     ) -> AppResult<Vec<UiaElement>> {
+        self.ui_tree_streaming_with_timeout(
+            hwnd,
+            max_depth,
+            max_nodes,
+            filter,
+            interactive_only,
+            control_types,
+            Some(UIA_DEFAULT_SOFT_TIMEOUT_MS),
+            deadline,
+            cancel,
+        )
+        .map(|o| o.elements)
+    }
+
+    /// Streams BFS UIA nodes back from the STA worker so even if a single COM provider call stalls,
+    /// all already-collected batches are returned cleanly with `truncated=true, timed_out=true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui_tree_streaming_with_timeout(
+        &self,
+        hwnd: isize,
+        max_depth: u32,
+        max_nodes: usize,
+        filter: Option<&str>,
+        interactive_only: bool,
+        control_types: Option<&[String]>,
+        timeout_ms: Option<u64>,
+        deadline: Instant,
+        cancel: &CancelToken,
+    ) -> AppResult<UiaTreeOutcome> {
         Self::check_pre_dispatch(deadline, cancel, false)?;
-        let (reply_tx, reply_rx) = mpsc::channel();
+        let requested_ms = timeout_ms
+            .unwrap_or(UIA_DEFAULT_SOFT_TIMEOUT_MS)
+            .clamp(200, 30_000);
+        let inner_soft_ms = requested_ms.saturating_sub(150).max(120);
+        let (stream_tx, stream_rx) = mpsc::channel();
         let gen_id = self.ensure_worker_and_send(false, |gen_id, _| UiaCommand::Tree {
             gen_id,
             hwnd,
@@ -515,9 +567,102 @@ impl UiaClient {
             filter: filter.map(str::to_string),
             interactive_only,
             control_types: control_types.map(|s| s.to_vec()),
-            reply: reply_tx,
+            soft_budget: Duration::from_millis(inner_soft_ms),
+            stream_tx,
         })?;
-        self.wait_reply(gen_id, &reply_rx, deadline, cancel, false)
+        self.wait_tree_stream(
+            gen_id,
+            &stream_rx,
+            deadline.min(Instant::now() + Duration::from_millis(requested_ms)),
+            cancel,
+        )
+    }
+
+    fn wait_tree_stream(
+        &self,
+        expected_gen: u64,
+        rx: &mpsc::Receiver<(u64, UiaTreeStreamMsg)>,
+        effective_deadline: Instant,
+        cancel: &CancelToken,
+    ) -> AppResult<UiaTreeOutcome> {
+        let mut collected = Vec::new();
+        loop {
+            crate::platform::overlay::poll_esc_if_active();
+            if cancel.is_esc_cancelled() {
+                self.detach_active_worker();
+                return Err(AppError::emergency_stop());
+            }
+            if cancel.is_client_cancelled() {
+                self.detach_active_worker();
+                return Err(AppError::new(
+                    "cancelled",
+                    "UIA operation cancelled by client",
+                ));
+            }
+            let now = Instant::now();
+            if now >= effective_deadline {
+                self.detach_active_worker();
+                while let Ok((g, msg)) = rx.try_recv() {
+                    if g == expected_gen
+                        && let UiaTreeStreamMsg::Batch(mut batch) = msg
+                    {
+                        collected.append(&mut batch);
+                    }
+                }
+                if !collected.is_empty() {
+                    return Ok(UiaTreeOutcome {
+                        elements: collected,
+                        truncated: true,
+                        timed_out: true,
+                    });
+                }
+                return Err(AppError::timeout("UIA tree traversal timed out"));
+            }
+            let slice = effective_deadline
+                .saturating_duration_since(now)
+                .min(WAIT_SLICE);
+            match rx.recv_timeout(slice) {
+                Ok((gen_id, msg)) => {
+                    if gen_id != expected_gen {
+                        continue;
+                    }
+                    match msg {
+                        UiaTreeStreamMsg::Batch(mut batch) => collected.append(&mut batch),
+                        UiaTreeStreamMsg::Done {
+                            truncated,
+                            timed_out,
+                        } => {
+                            return Ok(UiaTreeOutcome {
+                                elements: collected,
+                                truncated,
+                                timed_out,
+                            });
+                        }
+                        UiaTreeStreamMsg::Err(err) => {
+                            if !collected.is_empty() {
+                                return Ok(UiaTreeOutcome {
+                                    elements: collected,
+                                    truncated: true,
+                                    timed_out: false,
+                                });
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if !collected.is_empty() {
+                        return Ok(UiaTreeOutcome {
+                            elements: collected,
+                            truncated: true,
+                            timed_out: false,
+                        });
+                    }
+                    return Err(AppError::internal("UIA worker thread dropped stream"));
+                }
+            }
+        }
     }
 
     pub fn ui_invoke(
@@ -758,12 +903,11 @@ pub fn control_type_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
     }
 }
 
-fn read_runtime_id(el: &IUIAutomationElement) -> Option<String> {
+fn format_runtime_id_safearray(psa: *mut SAFEARRAY) -> Option<String> {
+    if psa.is_null() {
+        return None;
+    }
     unsafe {
-        let psa = el.GetRuntimeId().ok()?;
-        if psa.is_null() {
-            return None;
-        }
         let sa = &*psa;
         let mut formatted = None;
         if sa.cDims == 1
@@ -781,7 +925,29 @@ fn read_runtime_id(el: &IUIAutomationElement) -> Option<String> {
                 formatted = Some(joined);
             }
         }
-        let _ = SafeArrayDestroy(psa);
+        formatted
+    }
+}
+
+fn read_runtime_id(el: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        // Try cached RuntimeId first when provider supports caching UIA_RuntimeIdPropertyId;
+        // gracefully fall back to uncached GetRuntimeId() on any unsupported provider.
+        if let Ok(var) = el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) {
+            let inner = &var.Anonymous.Anonymous;
+            // VT_ARRAY (0x2000) | VT_I4 (3) == 0x2003
+            if inner.vt.0 == 0x2003 {
+                let psa = inner.Anonymous.parray;
+                if let Some(id) = format_runtime_id_safearray(psa) {
+                    return Some(id);
+                }
+            }
+        }
+        let psa = el.GetRuntimeId().ok()?;
+        let formatted = format_runtime_id_safearray(psa);
+        if !psa.is_null() {
+            let _ = SafeArrayDestroy(psa);
+        }
         formatted
     }
 }
@@ -815,6 +981,7 @@ fn build_cache_request(
             UIA_BoundingRectanglePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_NativeWindowHandlePropertyId,
+            UIA_RuntimeIdPropertyId,
         ] {
             let _ = req.AddProperty(prop);
         }
@@ -1035,159 +1202,197 @@ fn has_actionable_pattern(patterns: &[String]) -> bool {
     })
 }
 
-fn handle_ui_tree(
+#[allow(clippy::too_many_arguments)]
+fn handle_ui_tree_streaming(
     uia: &IUIAutomation,
+    gen_id: u64,
     hwnd: isize,
     max_depth: u32,
     max_nodes: usize,
     filter: Option<&str>,
     interactive_only: bool,
     control_types: Option<&[String]>,
-) -> AppResult<Vec<UiaElement>> {
-    let _ = win_info(hwnd)?;
-    let cache_req = build_cache_request(uia, true)?;
-    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd_from_isize(hwnd), &cache_req) }
-        .map_err(|e| AppError::win32(format!("UIA ElementFromHandleBuildCache failed: {e}")))?;
-    let walker = unsafe { uia.ControlViewWalker() }
-        .map_err(|e| AppError::win32(format!("UIA ControlViewWalker failed: {e}")))?;
+    soft_budget: Duration,
+    stream_tx: &mpsc::Sender<(u64, UiaTreeStreamMsg)>,
+) {
+    if let Err(err) = win_info(hwnd) {
+        let _ = stream_tx.send((gen_id, UiaTreeStreamMsg::Err(err)));
+        return;
+    }
+    let cache_req = match build_cache_request(uia, true) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = stream_tx.send((gen_id, UiaTreeStreamMsg::Err(err)));
+            return;
+        }
+    };
+    let root = match unsafe { uia.ElementFromHandleBuildCache(hwnd_from_isize(hwnd), &cache_req) } {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = stream_tx.send((
+                gen_id,
+                UiaTreeStreamMsg::Err(AppError::win32(format!(
+                    "UIA ElementFromHandleBuildCache failed: {e}"
+                ))),
+            ));
+            return;
+        }
+    };
+    let walker = match unsafe { uia.ControlViewWalker() } {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = stream_tx.send((
+                gen_id,
+                UiaTreeStreamMsg::Err(AppError::win32(format!(
+                    "UIA ControlViewWalker failed: {e}"
+                ))),
+            ));
+            return;
+        }
+    };
 
     let cap = max_nodes.clamp(1, 5000);
-    let mut out = Vec::new();
-    let mut visited = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(5);
-
-    walk_tree_collect(
-        &walker,
-        &cache_req,
-        &root,
-        0,
-        max_depth,
-        cap,
-        filter,
-        interactive_only,
-        control_types,
-        "/Window[0]".to_string(),
-        &mut visited,
-        deadline,
-        &mut out,
-    );
-
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_tree_collect(
-    walker: &IUIAutomationTreeWalker,
-    cache_req: &IUIAutomationCacheRequest,
-    el: &IUIAutomationElement,
-    depth: u32,
-    max_depth: u32,
-    max_nodes: usize,
-    filter: Option<&str>,
-    interactive_only: bool,
-    control_types: Option<&[String]>,
-    tree_path: String,
-    visited: &mut usize,
-    deadline: Instant,
-    out: &mut Vec<UiaElement>,
-) {
-    if out.len() >= max_nodes || *visited >= 10_000 || Instant::now() >= deadline {
-        return;
-    }
-    *visited += 1;
-
-    let meta = read_element_meta_cached(el, tree_path.clone(), false);
-    let passes_basic = element_matches_filter(&meta, filter)
-        && matches_control_types(&meta.control_type, control_types);
-    if passes_basic {
-        let should_probe = !interactive_only
-            || is_interactive_control_type(&meta.control_type)
-            || !is_non_interactive_control_type(&meta.control_type);
-        if should_probe {
-            let (patterns, value) = probe_cached_patterns_and_value(el, &meta.control_type);
-            let keep = !interactive_only
-                || should_keep_interactive_node(&meta.control_type, &patterns, &meta.name);
-            if keep {
-                let ref_id = read_runtime_id(el).unwrap_or(meta.ref_id);
-                out.push(UiaElement {
-                    ref_id,
-                    name: meta.name,
-                    control_type: meta.control_type,
-                    automation_id: meta.automation_id,
-                    class_name: meta.class_name,
-                    rect: meta.rect,
-                    enabled: meta.enabled,
-                    native_hwnd: meta.native_hwnd,
-                    native_hwnd_hex: format_hwnd(meta.native_hwnd),
-                    patterns,
-                    value,
-                    depth,
-                });
-            }
-        }
-    }
-
-    if depth >= max_depth || out.len() >= max_nodes {
-        return;
-    }
-
     let explicitly_wants_list_items = filter.map(str::trim).is_some_and(|s| !s.is_empty())
         || control_types.is_some_and(|ts| ts.iter().any(|t| is_list_item_type(t.trim())));
+    let list_cap = if interactive_only {
+        MAX_REPEATED_LIST_ITEMS_INTERACTIVE
+    } else {
+        MAX_REPEATED_LIST_ITEMS_PER_PARENT
+    };
 
-    let mut child_opt = unsafe { walker.GetFirstChildElementBuildCache(el, cache_req).ok() };
-    let mut type_counts: HashMap<String, usize> = HashMap::new();
-    while let Some(child) = child_opt {
-        if out.len() >= max_nodes || *visited >= 10_000 || Instant::now() >= deadline {
+    let deadline = Instant::now() + soft_budget;
+    let mut queue: VecDeque<(IUIAutomationElement, u32, String)> = VecDeque::new();
+    queue.push_back((root, 0, "/Window[0]".to_string()));
+
+    let mut visited = 0usize;
+    let mut emitted = 0usize;
+    let mut batch: Vec<UiaElement> = Vec::with_capacity(UIA_STREAM_BATCH_SIZE);
+    let mut truncated = false;
+    let mut timed_out = false;
+    let mut last_depth = 0u32;
+
+    while let Some((el, depth, tree_path)) = queue.pop_front() {
+        if depth != last_depth && !batch.is_empty() {
+            if stream_tx
+                .send((gen_id, UiaTreeStreamMsg::Batch(std::mem::take(&mut batch))))
+                .is_err()
+            {
+                return;
+            }
+            last_depth = depth;
+        }
+        if emitted >= cap || visited >= 10_000 {
+            truncated = true;
             break;
         }
-        let ct = unsafe {
-            child
-                .CachedControlType()
-                .or_else(|_| child.CurrentControlType())
-                .unwrap_or(UIA_CustomControlTypeId)
-        };
-        let ct_str = control_type_name(ct);
-        let idx = *type_counts.get(ct_str).unwrap_or(&0);
-        type_counts.insert(ct_str.to_string(), idx + 1);
+        if Instant::now() >= deadline {
+            truncated = true;
+            timed_out = true;
+            break;
+        }
+        visited += 1;
 
-        let list_cap = if interactive_only {
-            MAX_REPEATED_LIST_ITEMS_INTERACTIVE
-        } else {
-            MAX_REPEATED_LIST_ITEMS_PER_PARENT
-        };
-        if !explicitly_wants_list_items && is_list_item_type(ct_str) && idx >= list_cap {
-            child_opt = unsafe {
-                walker
-                    .GetNextSiblingElementBuildCache(&child, cache_req)
-                    .ok()
-            };
+        let meta = read_element_meta_cached(&el, tree_path.clone(), false);
+        let passes_basic = element_matches_filter(&meta, filter)
+            && matches_control_types(&meta.control_type, control_types);
+        if passes_basic {
+            let should_probe = !interactive_only
+                || is_interactive_control_type(&meta.control_type)
+                || !is_non_interactive_control_type(&meta.control_type);
+            if should_probe {
+                let (patterns, value) = probe_cached_patterns_and_value(&el, &meta.control_type);
+                let keep = !interactive_only
+                    || should_keep_interactive_node(&meta.control_type, &patterns, &meta.name);
+                if keep {
+                    let ref_id = read_runtime_id(&el).unwrap_or(meta.ref_id);
+                    batch.push(UiaElement {
+                        ref_id,
+                        name: meta.name,
+                        control_type: meta.control_type,
+                        automation_id: meta.automation_id,
+                        class_name: meta.class_name,
+                        rect: meta.rect,
+                        enabled: meta.enabled,
+                        native_hwnd: meta.native_hwnd,
+                        native_hwnd_hex: format_hwnd(meta.native_hwnd),
+                        patterns,
+                        value,
+                        depth,
+                    });
+                    emitted += 1;
+                    if batch.len() >= UIA_STREAM_BATCH_SIZE
+                        && stream_tx
+                            .send((gen_id, UiaTreeStreamMsg::Batch(std::mem::take(&mut batch))))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if emitted >= cap {
+            truncated = !queue.is_empty();
+            break;
+        }
+        if depth >= max_depth {
             continue;
         }
 
-        let child_path = format!("{tree_path}/{ct_str}[{idx}]");
+        let mut child_opt = unsafe { walker.GetFirstChildElementBuildCache(&el, &cache_req).ok() };
+        let mut type_counts: HashMap<String, usize> = HashMap::new();
+        while let Some(child) = child_opt {
+            if emitted >= cap || visited >= 10_000 {
+                truncated = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                truncated = true;
+                timed_out = true;
+                break;
+            }
+            let ct = unsafe {
+                child
+                    .CachedControlType()
+                    .or_else(|_| child.CurrentControlType())
+                    .unwrap_or(UIA_CustomControlTypeId)
+            };
+            let ct_str = control_type_name(ct);
+            let idx = *type_counts.get(ct_str).unwrap_or(&0);
+            type_counts.insert(ct_str.to_string(), idx + 1);
 
-        walk_tree_collect(
-            walker,
-            cache_req,
-            &child,
-            depth + 1,
-            max_depth,
-            max_nodes,
-            filter,
-            interactive_only,
-            control_types,
-            child_path,
-            visited,
-            deadline,
-            out,
-        );
+            if !explicitly_wants_list_items && is_list_item_type(ct_str) && idx >= list_cap {
+                child_opt = unsafe {
+                    walker
+                        .GetNextSiblingElementBuildCache(&child, &cache_req)
+                        .ok()
+                };
+                continue;
+            }
 
-        child_opt = unsafe {
-            walker
-                .GetNextSiblingElementBuildCache(&child, cache_req)
-                .ok()
-        };
+            let child_path = format!("{tree_path}/{ct_str}[{idx}]");
+            queue.push_back((child.clone(), depth + 1, child_path));
+            child_opt = unsafe {
+                walker
+                    .GetNextSiblingElementBuildCache(&child, &cache_req)
+                    .ok()
+            };
+        }
+        if timed_out {
+            break;
+        }
     }
+
+    if !batch.is_empty() {
+        let _ = stream_tx.send((gen_id, UiaTreeStreamMsg::Batch(batch)));
+    }
+    let _ = stream_tx.send((
+        gen_id,
+        UiaTreeStreamMsg::Done {
+            truncated,
+            timed_out,
+        },
+    ));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1496,6 +1701,9 @@ fn handle_ui_invoke(
         detail: Some(meta.ref_id),
         verified: None,
         changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
     })
 }
 
@@ -1556,6 +1764,9 @@ fn handle_ui_set_value(
         detail: Some(meta.ref_id),
         verified: None,
         changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
     })
 }
 
@@ -1809,5 +2020,40 @@ mod tests {
         let drop_start = Instant::now();
         drop(client);
         assert!(drop_start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn ui_tree_stream_timeout_returns_partial_batches_with_flags() {
+        let client = UiaClient::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let sample = UiaElement {
+            ref_id: "42.1".into(),
+            name: "Create".into(),
+            control_type: "MenuItem".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            rect: Rect::new(10, 10, 50, 20),
+            enabled: true,
+            native_hwnd: 0,
+            native_hwnd_hex: "0x0".into(),
+            patterns: vec!["Invoke".into()],
+            value: None,
+            depth: 1,
+        };
+        // Worker sends 1 batch then hangs (never sends Done).
+        tx.send((7, UiaTreeStreamMsg::Batch(vec![sample.clone()])))
+            .unwrap();
+        let outcome = client
+            .wait_tree_stream(
+                7,
+                &rx,
+                Instant::now() + Duration::from_millis(60),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(outcome.elements.len(), 1);
+        assert_eq!(outcome.elements[0].name, "Create");
+        assert!(outcome.truncated);
+        assert!(outcome.timed_out);
     }
 }

@@ -108,8 +108,8 @@ assert res["clusters"] == []
 fn r8_host_functions_registry_integrity_and_roundtrip() {
     assert_eq!(
         HOST_FUNCTIONS.len(),
-        25,
-        "Expected 25 host functions in v0.7.0"
+        28,
+        "Expected 28 host functions in v0.9.0"
     );
 
     let mut seen_names = HashSet::new();
@@ -370,16 +370,16 @@ fn r8_arg_extractor_follows_reordered_spec_and_defaults_and_renders_signature_on
 fn r8_help_builtin_overview_single_fn_and_error_signatures() {
     let mut session = SandboxSession::new().unwrap();
 
-    // 1. help() overview lists all 25 functions, max_turn_ms, and max_inline_images,
-    //    and stays compact (< 6.5 KB) so MCP clients never truncate it mid-output.
+    // 1. help() overview lists all 28 functions, max_turn_ms, and max_inline_images,
+    //    and stays compact (< 7.5 KB) so MCP clients never truncate it mid-output.
     let out_all = exec_ok(&mut session, "help()");
     let help_val = out_all.result.unwrap();
     let help_serialized_len = serde_json::to_string(&help_val).unwrap().len();
     assert!(
-        help_serialized_len < 6_500,
-        "help() overview JSON must stay compact (< 6500 bytes) to avoid client truncation, got {help_serialized_len} bytes"
+        help_serialized_len < 7_500,
+        "help() overview JSON must stay compact (< 7500 bytes) to avoid client truncation, got {help_serialized_len} bytes"
     );
-    assert_eq!(help_val["count"], json!(25));
+    assert_eq!(help_val["count"], json!(28));
     assert_eq!(help_val["max_turn_ms"], json!(DEFAULT_MAX_TURN_MS));
     assert_eq!(help_val["max_inline_images"], json!(MAX_INLINE_IMAGES));
     for spec in HOST_FUNCTIONS {

@@ -3,6 +3,12 @@ use crate::sandbox::bridge::{SandboxCallArgs, SandboxValue};
 use crate::sandbox::registry::{DefaultValue, HostFnSpec, ParamSpec, ParamType};
 use crate::types::{Rect, parse_hwnd_str};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetHandle {
+    Hwnd(isize),
+    ImgId(String),
+}
+
 pub struct ArgExtractor<'a> {
     spec: &'static HostFnSpec,
     pos: &'a [SandboxValue],
@@ -178,6 +184,15 @@ impl<'a> ArgExtractor<'a> {
     pub fn req_img_id(&mut self, name: &str) -> AppResult<String> {
         let v = self.req_raw(name, ParamType::Str)?;
         extract_img_id(v, name).map_err(|e| self.with_sig(e))
+    }
+
+    /// Accepts either a window HWND (int, hex/dec str, window dict) or an image handle
+    /// (`img_id` str or capture/preview dict containing `"img_id"`).
+    /// Preview dicts (which contain both `"img_id"` and `"hwnd"`) resolve to `ImgId`
+    /// so `find_text(preview, ...)` reuses the already-captured image without re-capturing.
+    pub fn req_target(&mut self, name: &str) -> AppResult<TargetHandle> {
+        let v = self.req_raw(name, ParamType::Target)?;
+        extract_target(v, name).map_err(|e| self.with_sig(e))
     }
 
     /// Accepts either an optional `img_id` string or a capture/preview dict containing `"img_id"`.
@@ -418,6 +433,48 @@ fn extract_img_id(obj: &SandboxValue, name: &str) -> AppResult<String> {
         }
         _ => Err(AppError::invalid_arg(format!(
             "'{name}' must be an img_id str or capture dict, got {}",
+            obj.type_name()
+        ))),
+    }
+}
+
+fn extract_target(obj: &SandboxValue, name: &str) -> AppResult<TargetHandle> {
+    match obj {
+        SandboxValue::Int(_) | SandboxValue::BigInt(_) => {
+            Ok(TargetHandle::Hwnd(extract_hwnd(obj, name)?))
+        }
+        SandboxValue::Str(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("0x")
+                || trimmed.starts_with("0X")
+                || trimmed.parse::<isize>().is_ok()
+            {
+                Ok(TargetHandle::Hwnd(parse_hwnd_str(trimmed)?))
+            } else if !trimmed.is_empty() {
+                Ok(TargetHandle::ImgId(trimmed.to_string()))
+            } else {
+                Err(AppError::invalid_arg(format!("'{name}' cannot be empty")))
+            }
+        }
+        SandboxValue::Dict(entries) => {
+            for (k, v) in entries {
+                if matches!(k, SandboxValue::Str(ks) if ks == "img_id")
+                    && let SandboxValue::Str(id) = v
+                {
+                    return Ok(TargetHandle::ImgId(id.clone()));
+                }
+            }
+            for (k, v) in entries {
+                if matches!(k, SandboxValue::Str(ks) if ks == "hwnd") {
+                    return Ok(TargetHandle::Hwnd(extract_hwnd(v, name)?));
+                }
+            }
+            Err(AppError::invalid_arg(format!(
+                "'{name}' dict missing 'img_id' or 'hwnd' field"
+            )))
+        }
+        _ => Err(AppError::invalid_arg(format!(
+            "'{name}' must be an HWND, img_id str, or window/capture/preview dict, got {}",
             obj.type_name()
         ))),
     }

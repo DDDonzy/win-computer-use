@@ -2,7 +2,7 @@ pub use crate::config::{
     MAX_IMAGE_HANDLES, MAX_IMAGE_MEMORY_BYTES, MAX_INLINE_IMAGES, MAX_PREVIEW_VIEWS,
 };
 use crate::error::{AppError, AppResult};
-use crate::types::{PreviewInfo, Rect, StoredImageSummary, format_hwnd};
+use crate::types::{PopupInfo, PreviewInfo, Rect, StoredImageSummary, format_hwnd};
 pub use crate::vision::image::{CaptureSource, NewImageParams, PreviewView, StoredImage};
 use crate::vision::ops::{bilinear_resize_rgba, crop_rgba_slice, resolve_region};
 use base64::Engine as _;
@@ -538,6 +538,12 @@ impl ViewRegistry {
         self.pending_previews.clear();
     }
 
+    pub fn attach_last_pending_popups(&mut self, popups: Vec<PopupInfo>) {
+        if let Some((info, _)) = self.pending_previews.last_mut() {
+            info.popups = popups;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn register_preview(
         &mut self,
@@ -698,6 +704,7 @@ impl ViewRegistry {
             inline_omitted_reason: None,
             method: img.source.method.clone(),
             trusted_for_background: img.source.trusted_for_background,
+            popups: Vec::new(),
         };
         self.pending_previews.push((info.clone(), png_bytes));
         Ok(info)
