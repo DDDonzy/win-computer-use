@@ -637,7 +637,7 @@ impl CapabilitiesReader for MockCapReader {
         Ok(CapabilitiesReport {
             server: ServerInfo {
                 name: "win-computer-use".to_string(),
-                version: "0.9.0".to_string(),
+                version: "0.9.1".to_string(),
                 sandbox: "rustpython-0.6.0".to_string(),
                 max_turn_ms: 2_000,
                 esc_monitor: "disabled".to_string(),

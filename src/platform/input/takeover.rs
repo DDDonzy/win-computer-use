@@ -2,7 +2,10 @@ use crate::config::{MAX_FOCUS_LEASE_IDLE_MS, MAX_MOUSE_HOLD_MS, TIER3_MUTEX_NAME
 use crate::error::{AppError, AppResult};
 use crate::platform::input::keys::make_key_input;
 use crate::platform::input::release_guard::{HeldInputEntry, InputReleaseGuard};
-use crate::platform::window::{get_ime_open, hwnd_from_isize, set_ime_open, window_pid};
+use crate::platform::window::{
+    get_class_name_string, get_ime_open, hwnd_from_isize, set_ime_open, win_list_filtered,
+    window_pid,
+};
 use crate::types::{CancelToken, format_hwnd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,9 +19,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
-    GetWindowThreadProcessId, HWND_TOP, IsWindow, PostMessageW, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, SwitchToThisWindow, WM_KEYDOWN, WM_KEYUP,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CS_DROPSHADOW, GCL_STYLE, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GetClassLongW, GetForegroundWindow, GetWindow, GetWindowLongW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    SwitchToThisWindow, WM_KEYDOWN, WM_KEYUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::HSTRING;
 
@@ -186,13 +191,99 @@ pub fn dispatch_send_input(inputs: &[INPUT]) -> Result<usize, SendInputFailure> 
     Ok(sent)
 }
 
+/// Detects transient popup menus (`QMenu` / `#32768` / `ComboLBox` / `CS_DROPSHADOW` popups /
+/// `WS_EX_NOACTIVATE`) that must NOT be directly force-activated or shown cross-process.
+/// Calling `SetWindowPos(..., SWP_SHOWWINDOW)` or `SwitchToThisWindow` cross-process on a
+/// `CS_DROPSHADOW` popup resurrects closed menus as transparent ghosts and causes Windows
+/// `win32kfull!xxxAddShadow` to leak an orphaned `SysShadow` HWND onto our worker thread.
+pub(crate) fn is_non_activating_popup_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_NOACTIVATE.0) != 0 {
+            return true;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let is_popup = (style & WS_POPUP.0) != 0;
+        let is_tool_or_topmost = (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)) != 0;
+        if is_popup && is_tool_or_topmost {
+            let lower = get_class_name_string(hwnd).to_ascii_lowercase();
+            if lower == "#32768"
+                || lower == "combolbox"
+                || lower.contains("popup")
+                || lower.contains("dropdown")
+                || lower.contains("menu")
+            {
+                return true;
+            }
+            let class_style = GetClassLongW(hwnd, GCL_STYLE);
+            if (class_style & CS_DROPSHADOW.0) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn resolve_focus_host_for_popup(popup: HWND, target_pid: u32) -> Option<HWND> {
+    unsafe {
+        if let Ok(owner) = GetWindow(popup, GW_OWNER)
+            && !owner.is_invalid()
+            && IsWindow(Some(owner)).as_bool()
+            && IsWindowVisible(owner).as_bool()
+            && !is_non_activating_popup_window(owner)
+        {
+            return Some(owner);
+        }
+    }
+    if target_pid == 0 {
+        return None;
+    }
+    let wins = win_list_filtered(None, None, None, true, Some(target_pid)).unwrap_or_default();
+    wins.into_iter()
+        .filter(|w| w.hwnd != popup.0 as isize && w.rect.w > 0 && w.rect.h > 0)
+        .filter_map(|w| {
+            let h = hwnd_from_isize(w.hwnd);
+            if unsafe { IsWindowVisible(h).as_bool() } && !is_non_activating_popup_window(h) {
+                let area = u64::from(w.rect.w) * u64::from(w.rect.h);
+                Some((area, h))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, h)| h)
+}
+
 /// Best-effort Win32 foreground focus acquisition hardened against `ForegroundLockTimeout`
 /// and transient focus transitions without synthesizing real keyboard keys (e.g. `VK_MENU`).
+///
+/// Never calls `SetWindowPos(..., SWP_SHOWWINDOW)` on foreign windows (which resurrects hidden
+/// popups and leaks cross-process `SysShadow` HWNDs onto our message-loop-less worker thread).
 pub(crate) fn try_focus_window_hardened(target: HWND) -> bool {
     unsafe {
+        if target.is_invalid()
+            || !IsWindow(Some(target)).as_bool()
+            || !IsWindowVisible(target).as_bool()
+        {
+            return false;
+        }
         if GetForegroundWindow() == target {
             return true;
         }
+        if is_non_activating_popup_window(target) {
+            let pid = window_pid(target.0 as isize);
+            if foreground_still_belongs_to(target, pid) {
+                return true;
+            }
+            if let Some(host) = resolve_focus_host_for_popup(target, pid) {
+                return try_focus_window_hardened(host);
+            }
+            return false;
+        }
+
         let _ = SetForegroundWindow(target);
         if GetForegroundWindow() == target {
             return true;
@@ -204,6 +295,9 @@ pub(crate) fn try_focus_window_hardened(target: HWND) -> bool {
 
         let wait_budgets_ms = [15u64, 25u64, 35u64];
         for (attempt, &budget_ms) in wait_budgets_ms.iter().enumerate() {
+            if !IsWindow(Some(target)).as_bool() || !IsWindowVisible(target).as_bool() {
+                return false;
+            }
             let fg = GetForegroundWindow();
             if fg == target {
                 return true;
@@ -232,15 +326,6 @@ pub(crate) fn try_focus_window_hardened(target: HWND) -> bool {
                 };
 
             let _ = BringWindowToTop(target);
-            let _ = SetWindowPos(
-                target,
-                Some(HWND_TOP),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
             let _ = SetForegroundWindow(target);
 
             if attached_target {
@@ -254,7 +339,7 @@ pub(crate) fn try_focus_window_hardened(target: HWND) -> bool {
                 return true;
             }
 
-            if attempt >= 1 {
+            if attempt >= 1 && IsWindowVisible(target).as_bool() {
                 SwitchToThisWindow(target, true);
                 let _ = SetForegroundWindow(target);
             }
@@ -412,6 +497,18 @@ impl TakeoverGuard {
         cancel: Option<&CancelToken>,
     ) -> AppResult<Self> {
         let started = Instant::now();
+        if target.is_invalid()
+            || !unsafe { IsWindow(Some(target)).as_bool() }
+            || !unsafe { IsWindowVisible(target).as_bool() }
+        {
+            return Err(AppError::new(
+                "window_closed",
+                format!(
+                    "Target window {} is hidden or closed",
+                    format_hwnd(target.0 as isize)
+                ),
+            ));
+        }
         let mutex = Tier3ProcessMutex::acquire(deadline, cancel)?;
         let prev_fg = unsafe { GetForegroundWindow() };
         let prev_ime = get_ime_open(target);
@@ -672,8 +769,9 @@ impl TurnInputLease {
             let same_app = lease.guard.target == target
                 || (lease.guard.target_pid != 0 && lease.guard.target_pid == new_pid);
             if same_app {
-                if lease.guard.target != target {
-                    // Switching to a sibling dialog/popup of the same app while keeping prev_fg & mutex.
+                if lease.guard.target != target && !is_non_activating_popup_window(target) {
+                    // Switching to a sibling dialog of the same app while keeping prev_fg & mutex.
+                    // Never force-activate transient popup menus (would collapse menus or leak SysShadow).
                     let _ = attach_and_focus_window(target);
                 }
                 if force_ime_off && !lease.guard.ime_modified && get_ime_open(target) != Some(false)
@@ -997,5 +1095,144 @@ mod tests {
             recovered.recovered_abandoned(),
             "Expected WAIT_ABANDONED recovery after owner thread died"
         );
+    }
+
+    #[test]
+    fn focus_never_resurrects_hidden_popup_or_leaks_sysshadow_onto_worker_thread() {
+        use std::mem::size_of;
+        use std::sync::mpsc;
+        use windows::Win32::Foundation::{HINSTANCE, LRESULT};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CS_SAVEBITS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+            EnumThreadWindows, GetMessageW, MSG, RegisterClassExW, TranslateMessage, WNDCLASSEXW,
+            WS_VISIBLE,
+        };
+        use windows::core::{BOOL, w};
+
+        unsafe extern "system" fn popup_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe extern "system" fn count_sysshadow_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let count = unsafe { &mut *(lparam.0 as *mut usize) };
+            if get_class_name_string(hwnd).eq_ignore_ascii_case("SysShadow") {
+                *count += 1;
+            }
+            BOOL(1)
+        }
+
+        let (tx, rx) = mpsc::channel::<(isize, isize, u32)>();
+        let ui_thread = std::thread::spawn(move || unsafe {
+            let hinst = GetModuleHandleW(None)
+                .map(|m| HINSTANCE(m.0))
+                .unwrap_or_default();
+            let cls = w!("WcuTestDropShadowPopup");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DROPSHADOW | CS_SAVEBITS,
+                lpfnWndProc: Some(popup_proc),
+                hInstance: hinst,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            // Hidden CS_DROPSHADOW popup (simulates a Qt QMenu that already closed).
+            let hidden_popup = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls,
+                w!("HiddenPanels"),
+                WS_POPUP,
+                -4000,
+                -4000,
+                160,
+                200,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap();
+            // Visible CS_DROPSHADOW popup (off-screen so it does not disturb desktop).
+            let visible_popup = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls,
+                w!("VisiblePanels"),
+                WS_POPUP | WS_VISIBLE,
+                -4200,
+                -4200,
+                160,
+                200,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap();
+
+            let ui_tid = GetCurrentThreadId();
+            let _ = tx.send((hidden_popup.0 as isize, visible_popup.0 as isize, ui_tid));
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hidden_popup);
+            let _ = DestroyWindow(visible_popup);
+        });
+
+        let (hidden_raw, visible_raw, ui_tid) = rx.recv().unwrap();
+
+        // Run focus attempts from a separate message-loop-less worker thread (like MCP worker).
+        let worker = std::thread::spawn(move || {
+            let hidden_h = hwnd_from_isize(hidden_raw);
+            let visible_h = hwnd_from_isize(visible_raw);
+            assert!(is_non_activating_popup_window(hidden_h));
+            assert!(is_non_activating_popup_window(visible_h));
+            assert!(
+                !try_focus_window_hardened(hidden_h),
+                "Hidden popup must not be focused or resurrected"
+            );
+            let _ = try_focus_window_hardened(visible_h);
+
+            // Hidden popup must STILL be invisible.
+            assert!(
+                !unsafe { IsWindowVisible(hidden_h).as_bool() },
+                "Hidden CS_DROPSHADOW popup was resurrected!"
+            );
+
+            // Calling worker thread MUST own zero SysShadow windows.
+            let mut shadow_count: usize = 0;
+            let worker_tid = unsafe { GetCurrentThreadId() };
+            let _ = unsafe {
+                EnumThreadWindows(
+                    worker_tid,
+                    Some(count_sysshadow_cb),
+                    LPARAM(&mut shadow_count as *mut usize as isize),
+                )
+            };
+            assert_eq!(
+                shadow_count, 0,
+                "Worker thread leaked {shadow_count} SysShadow HWND(s)!"
+            );
+        });
+        worker.join().unwrap();
+
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                ui_tid,
+                windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        let _ = ui_thread.join();
     }
 }
