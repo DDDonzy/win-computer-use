@@ -1,3 +1,4 @@
+use crate::platform::capabilities::{enumerate_monitors, init_dpi_awareness, query_system_dpi};
 use crate::platform::desktop::try_switch_thread_desktop_to_default;
 use crate::platform::input::takeover::{is_esc_suppressed, set_esc_suppressed_override};
 use crate::types::CancelToken;
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GWL_EXSTYLE, GetMessageW, GetSystemMetrics, GetWindowDisplayAffinity,
     GetWindowLongW, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LWA_ALPHA, LWA_COLORKEY, MSG,
     PostThreadMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetTimer,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer,
     SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_DISPLAY_AFFINITY, WM_APP, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KEYUP, WM_PAINT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
@@ -130,8 +131,6 @@ static OVERLAY_INIT_ONCE: OnceLock<()> = OnceLock::new();
 struct OverlayRegistry {
     ordered: Vec<isize>,
     set: HashSet<isize>,
-    border_hwnd: isize,
-    banner_hwnd: isize,
 }
 
 fn overlay_registry() -> &'static RwLock<OverlayRegistry> {
@@ -567,32 +566,85 @@ unsafe extern "system" fn overlay_banner_wndproc(
     }
 }
 
-fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MonitorOverlayLayout {
+    border_x: i32,
+    border_y: i32,
+    border_w: i32,
+    border_h: i32,
+    banner_x: i32,
+    banner_y: i32,
+    banner_w: i32,
+    banner_h: i32,
+}
+
+fn compute_monitor_overlay_layout(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+    scale: f64,
+) -> MonitorOverlayLayout {
+    let eff_scale = scale.clamp(1.0, 3.0);
+    let safe_w = mon_w.max(320);
+    let safe_h = mon_h.max(240);
+    let side_margin = scale_px(48.0, eff_scale);
+    let max_banner_w = (safe_w - side_margin).max(240).min(safe_w);
+    let banner_w = scale_px(BASE_BANNER_WIDTH_96DPI, eff_scale).min(max_banner_w);
+    let banner_h = scale_px(BASE_BANNER_HEIGHT_96DPI, eff_scale).min(safe_h);
+    let banner_x = mon_x + (safe_w - banner_w) / 2;
+    let banner_y = mon_y + scale_px(BASE_BANNER_TOP_MARGIN_96DPI, eff_scale);
+    MonitorOverlayLayout {
+        border_x: mon_x,
+        border_y: mon_y,
+        border_w: safe_w,
+        border_h: safe_h,
+        banner_x,
+        banner_y,
+        banner_w,
+        banner_h,
+    }
+}
+
+fn collect_monitor_overlay_layouts() -> Vec<MonitorOverlayLayout> {
+    let mut monitors = enumerate_monitors(query_system_dpi());
+    monitors.retain(|m| m.bounds.w > 0 && m.bounds.h > 0);
+    // Keep primary monitor first for deterministic ordering and timer anchoring.
+    monitors.sort_by_key(|m| (!m.primary, m.bounds.x, m.bounds.y));
+
+    if monitors.is_empty() {
+        let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
+        let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
+        return vec![compute_monitor_overlay_layout(
+            0,
+            0,
+            sw,
+            sh,
+            system_dpi_scale(),
+        )];
+    }
+
+    monitors
+        .into_iter()
+        .map(|m| {
+            compute_monitor_overlay_layout(
+                m.bounds.x,
+                m.bounds.y,
+                m.bounds.w as i32,
+                m.bounds.h as i32,
+                m.scale,
+            )
+        })
+        .collect()
+}
+
+fn create_overlay_windows_for_monitor(
+    hinst: HINSTANCE,
+    border_cls: windows::core::PCWSTR,
+    banner_cls: windows::core::PCWSTR,
+    layout: MonitorOverlayLayout,
+) -> Option<(HWND, HWND)> {
     unsafe {
-        let border_cls = w!("AgyOverlayBorderClass");
-        let banner_cls = w!("AgyOverlayBannerClass");
-
-        let wc_border = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(overlay_border_wndproc),
-            hInstance: hinst,
-            lpszClassName: border_cls,
-            ..Default::default()
-        };
-        let wc_banner = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(overlay_banner_wndproc),
-            hInstance: hinst,
-            lpszClassName: banner_cls,
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc_border);
-        let _ = RegisterClassExW(&wc_banner);
-
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
         let ex_style =
             WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
@@ -601,10 +653,10 @@ fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
             border_cls,
             w!(""),
             WS_POPUP,
-            0,
-            0,
-            sw,
-            sh,
+            layout.border_x,
+            layout.border_y,
+            layout.border_w,
+            layout.border_h,
             None,
             None,
             Some(hinst),
@@ -612,22 +664,15 @@ fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
         )
         .ok()?;
 
-        let scale = system_dpi_scale();
-        let banner_w =
-            scale_px(BASE_BANNER_WIDTH_96DPI, scale).min((sw - scale_px(48.0, scale)).max(320));
-        let banner_h = scale_px(BASE_BANNER_HEIGHT_96DPI, scale);
-        let banner_x = (sw - banner_w) / 2;
-        let banner_y = scale_px(BASE_BANNER_TOP_MARGIN_96DPI, scale);
-
         let banner_hwnd = CreateWindowExW(
             ex_style,
             banner_cls,
             w!(""),
             WS_POPUP,
-            banner_x,
-            banner_y,
-            banner_w,
-            banner_h,
+            layout.banner_x,
+            layout.banner_y,
+            layout.banner_w,
+            layout.banner_h,
             None,
             None,
             Some(hinst),
@@ -640,6 +685,26 @@ fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
             return None;
         };
 
+        // Re-assert exact physical bounds after creation so mixed-DPI secondary monitors stay crisp.
+        let _ = SetWindowPos(
+            border_hwnd,
+            None,
+            layout.border_x,
+            layout.border_y,
+            layout.border_w,
+            layout.border_h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+        let _ = SetWindowPos(
+            banner_hwnd,
+            None,
+            layout.banner_x,
+            layout.banner_y,
+            layout.banner_w,
+            layout.banner_h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+
         let _ = SetLayeredWindowAttributes(
             border_hwnd,
             TRANSPARENT_COLOR_KEY,
@@ -647,7 +712,14 @@ fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
             LWA_COLORKEY | LWA_ALPHA,
         );
         let _ = SetLayeredWindowAttributes(banner_hwnd, COLORREF(0), 242, LWA_ALPHA);
-        let rgn = CreateRoundRectRgn(0, 0, banner_w + 1, banner_h + 1, banner_h, banner_h);
+        let rgn = CreateRoundRectRgn(
+            0,
+            0,
+            layout.banner_w + 1,
+            layout.banner_h + 1,
+            layout.banner_h,
+            layout.banner_h,
+        );
         if !rgn.is_invalid() {
             // SetWindowRgn takes ownership of rgn on non-zero return.
             if SetWindowRgn(banner_hwnd, Some(rgn), false) == 0 {
@@ -671,49 +743,93 @@ fn create_overlay_windows(hinst: HINSTANCE) -> Option<(HWND, HWND)> {
     }
 }
 
-fn apply_overlay_visual_state(border_hwnd: HWND, banner_hwnd: HWND, state: OverlayVisualState) {
+fn create_overlay_windows(hinst: HINSTANCE) -> Vec<(HWND, HWND)> {
     unsafe {
-        if !border_hwnd.is_invalid() {
-            let _ = KillTimer(Some(border_hwnd), TIMER_EMERGENCY_TOAST_HIDE);
+        let border_cls = w!("AgyOverlayBorderClass");
+        let banner_cls = w!("AgyOverlayBannerClass");
+
+        let wc_border = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(overlay_border_wndproc),
+            hInstance: hinst,
+            lpszClassName: border_cls,
+            ..Default::default()
+        };
+        let wc_banner = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(overlay_banner_wndproc),
+            hInstance: hinst,
+            lpszClassName: banner_cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc_border);
+        let _ = RegisterClassExW(&wc_banner);
+
+        let layouts = collect_monitor_overlay_layouts();
+        let mut pairs = Vec::with_capacity(layouts.len());
+        for layout in layouts {
+            if let Some(pair) =
+                create_overlay_windows_for_monitor(hinst, border_cls, banner_cls, layout)
+            {
+                pairs.push(pair);
+            }
+        }
+        pairs
+    }
+}
+
+fn apply_overlay_visual_state(pairs: &[(HWND, HWND)], state: OverlayVisualState) {
+    unsafe {
+        let timer_hwnd = pairs.first().map(|(b, _)| *b).filter(|h| !h.is_invalid());
+        if let Some(th) = timer_hwnd {
+            let _ = KillTimer(Some(th), TIMER_EMERGENCY_TOAST_HIDE);
         }
         if state == OverlayVisualState::Idle {
-            if !border_hwnd.is_invalid() {
-                let _ = ShowWindow(border_hwnd, SW_HIDE);
-            }
-            if !banner_hwnd.is_invalid() {
-                let _ = ShowWindow(banner_hwnd, SW_HIDE);
+            for &(border_hwnd, banner_hwnd) in pairs {
+                if !border_hwnd.is_invalid() {
+                    let _ = ShowWindow(border_hwnd, SW_HIDE);
+                }
+                if !banner_hwnd.is_invalid() {
+                    let _ = ShowWindow(banner_hwnd, SW_HIDE);
+                }
             }
             return;
         }
-        if !border_hwnd.is_invalid() {
-            let _ = SetWindowPos(
-                border_hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(border_hwnd, SW_SHOWNA);
-            let _ = InvalidateRect(Some(border_hwnd), None, false);
+        for &(border_hwnd, banner_hwnd) in pairs {
+            if !border_hwnd.is_invalid() {
+                let _ = SetWindowPos(
+                    border_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(border_hwnd, SW_SHOWNA);
+                let _ = InvalidateRect(Some(border_hwnd), None, false);
+            }
+            if !banner_hwnd.is_invalid() {
+                let _ = SetWindowPos(
+                    banner_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(banner_hwnd, SW_SHOWNA);
+                let _ = InvalidateRect(Some(banner_hwnd), None, false);
+            }
         }
-        if !banner_hwnd.is_invalid() {
-            let _ = SetWindowPos(
-                banner_hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(banner_hwnd, SW_SHOWNA);
-            let _ = InvalidateRect(Some(banner_hwnd), None, false);
-        }
-        if state == OverlayVisualState::EmergencyStopped && !border_hwnd.is_invalid() {
+        if state == OverlayVisualState::EmergencyStopped
+            && let Some(th) = timer_hwnd
+        {
             let _ = SetTimer(
-                Some(border_hwnd),
+                Some(th),
                 TIMER_EMERGENCY_TOAST_HIDE,
                 EMERGENCY_TOAST_DURATION_MS,
                 None,
@@ -723,6 +839,7 @@ fn apply_overlay_visual_state(border_hwnd: HWND, banner_hwnd: HWND, state: Overl
 }
 
 fn run_overlay_ui_thread(ready_tx: mpsc::Sender<()>) {
+    init_dpi_awareness();
     let _ = try_switch_thread_desktop_to_default();
     let tid = unsafe { GetCurrentThreadId() };
     OVERLAY_THREAD_ID.store(tid as u64, Ordering::Release);
@@ -733,21 +850,21 @@ fn run_overlay_ui_thread(ready_tx: mpsc::Sender<()>) {
             .unwrap_or_default()
     };
 
-    let (border_hwnd, banner_hwnd) = match create_overlay_windows(hinst) {
-        Some((b, p)) => {
-            if let Ok(mut reg) = overlay_registry().write() {
-                let b_val = b.0 as isize;
-                let p_val = p.0 as isize;
-                reg.border_hwnd = b_val;
-                reg.banner_hwnd = p_val;
-                reg.ordered = vec![b_val, p_val];
-                reg.set.insert(b_val);
-                reg.set.insert(p_val);
-            }
-            (b, p)
+    let pairs = create_overlay_windows(hinst);
+    if !pairs.is_empty()
+        && let Ok(mut reg) = overlay_registry().write()
+    {
+        reg.ordered.clear();
+        reg.set.clear();
+        for &(b, p) in &pairs {
+            let b_val = b.0 as isize;
+            let p_val = p.0 as isize;
+            reg.ordered.push(b_val);
+            reg.ordered.push(p_val);
+            reg.set.insert(b_val);
+            reg.set.insert(p_val);
         }
-        None => (HWND::default(), HWND::default()),
-    };
+    }
 
     let hook: Option<HHOOK> =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), Some(hinst), 0).ok() };
@@ -765,7 +882,7 @@ fn run_overlay_ui_thread(ready_tx: mpsc::Sender<()>) {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_APP_SET_STATE {
                 let state = OverlayVisualState::from_u8(msg.wParam.0 as u8);
-                apply_overlay_visual_state(border_hwnd, banner_hwnd, state);
+                apply_overlay_visual_state(&pairs, state);
                 continue;
             }
             if msg.message == WM_TIMER
@@ -774,7 +891,7 @@ fn run_overlay_ui_thread(ready_tx: mpsc::Sender<()>) {
                 && current_overlay_state() == OverlayVisualState::EmergencyStopped
             {
                 CURRENT_VISUAL_STATE.store(OverlayVisualState::Idle as u8, Ordering::Release);
-                apply_overlay_visual_state(border_hwnd, banner_hwnd, OverlayVisualState::Idle);
+                apply_overlay_visual_state(&pairs, OverlayVisualState::Idle);
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -834,5 +951,35 @@ mod tests {
         let _ = handle_ll_esc_key_event(false);
 
         set_active_task_for_test(false, None);
+    }
+
+    #[test]
+    fn monitor_overlay_layout_centers_per_monitor_dpi_and_handles_negative_origins() {
+        // Primary landscape 4K @ 150% DPI
+        let primary = compute_monitor_overlay_layout(0, 0, 3840, 2160, 1.5);
+        assert_eq!(primary.border_x, 0);
+        assert_eq!(primary.border_y, 0);
+        assert_eq!(primary.border_w, 3840);
+        assert_eq!(primary.border_h, 2160);
+        assert_eq!(primary.banner_w, 840);
+        assert_eq!(primary.banner_h, 78);
+        assert_eq!(primary.banner_x, 1500);
+        assert_eq!(primary.banner_y, 24);
+
+        // Secondary portrait 4K @ 150% DPI with negative top offset
+        let portrait = compute_monitor_overlay_layout(3840, -1094, 2160, 3840, 1.5);
+        assert_eq!(portrait.border_x, 3840);
+        assert_eq!(portrait.border_y, -1094);
+        assert_eq!(portrait.banner_w, 840);
+        assert_eq!(portrait.banner_h, 78);
+        assert_eq!(portrait.banner_x, 3840 + (2160 - 840) / 2);
+        assert_eq!(portrait.banner_y, -1094 + 24);
+
+        // Left-side 1080p @ 100% DPI with negative X origin
+        let left_hd = compute_monitor_overlay_layout(-1920, 0, 1920, 1080, 1.0);
+        assert_eq!(left_hd.banner_w, 560);
+        assert_eq!(left_hd.banner_h, 52);
+        assert_eq!(left_hd.banner_x, -1920 + (1920 - 560) / 2);
+        assert_eq!(left_hd.banner_y, 16);
     }
 }
