@@ -1,5 +1,8 @@
 use crate::error::{AppError, AppResult};
-use crate::platform::{input::TurnInputLease, launcher, window as win32_window};
+use crate::platform::{
+    input::{SessionInputPrefs, TurnInputLease},
+    launcher, window as win32_window,
+};
 use crate::sandbox::args::ArgExtractor;
 use crate::sandbox::bindings::{EscGuard, system::sleep_bounded_checking_esc};
 use crate::sandbox::bridge::serialize_to_json;
@@ -20,6 +23,7 @@ pub(crate) fn dispatch(
     telemetry: &mut Telemetry,
     exec_state: &mut ExecutionState,
     turn_lease: &mut TurnInputLease,
+    input_prefs: &mut SessionInputPrefs,
 ) -> AppResult<Value> {
     match func {
         HostFunction::WinList => {
@@ -77,6 +81,7 @@ pub(crate) fn dispatch(
         }
         HostFunction::WinFocus => {
             let hwnd = ext.req_hwnd("hwnd")?;
+            let sticky = ext.default_bool("sticky")?;
             ext.finish()?;
             if no_foreground {
                 return Err(AppError::guardrail(
@@ -85,12 +90,15 @@ pub(crate) fn dispatch(
                 ));
             }
             esc_guard.check_not_aborted()?;
+            turn_lease.set_keep_focus(false);
             turn_lease.release_focus_lease(&mut exec_state.cleanup_errors);
             exec_state.effects = "possible".to_string();
             exec_state.retry = "inspect_first".to_string();
             let ok = win32_window::win_focus(hwnd)?;
             telemetry.actions_count += 1;
             if ok {
+                input_prefs.set_sticky_focus(hwnd, sticky);
+                turn_lease.set_keep_focus(sticky);
                 exec_state.last_completed_action =
                     Some(format!("win_focus(hwnd={})", format_hwnd(hwnd)));
             }

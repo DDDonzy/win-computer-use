@@ -4,18 +4,18 @@ Windows desktop automation via two MCP tools:
 - `computer_exec`: run short Python orchestration scripts using ONLY the built-in functions below and plain Python syntax—no imports needed (do not import `os`, `pathlib`, or file/network modules; variables and image handles persist across calls until `reset_session=true`).
 
 Guidance:
-- Background only by default: use UIA (`ui_invoke`, `ui_set_value`) or default `mode="auto"` (background messages—never moves the user's cursor). Do NOT pass `mode="foreground"` or call `win_focus` upfront; only fall back after verifying background input had no effect (via `verify_region` or `snap`), or if the window is minimized.
-- Keep scripts short and batch steps in one call: use `snap(hwnd)` for one-step capture+preview, `click_text()`/`find_text()` for text labels/menus when UIA is sparse, `wait_ms=` on actions instead of `time.sleep`, omit comments/default args/extra prints, and pass `view=p` directly (works on clicks, drags, `verify_region`, and zoomed `snap`/`img_for_ai`). Pass `return_image=true` whenever calling `snap()`/`img_for_ai()` to inspect a preview; leave `false` for non-visual scripts.
+- Background-first with adaptive foreground: use UIA (`ui_invoke`, `ui_set_value`) or default `mode="auto"` (background messages—never moves the user's cursor on standard apps). `mode="auto"` automatically routes known custom GPU/OpenGL/Vulkan windows—and any window where `verify_region` escalated from background to foreground—to sticky foreground focus across turns (never yanking focus back between turns); use `win_focus(hwnd, sticky=False)` to release sticky focus.
+- Keep scripts short and batch steps in one call: use `snap(hwnd, grid=True)` when clicking precision UI controls visually (overlays a subtle ruler matching `view=p` coords without altering the stored 1:1 image), `click_text()`/`find_text()` for text labels/menus when UIA is sparse, `wait_ms=` on actions instead of `time.sleep`, omit comments/default args/extra prints, and pass `view=p` directly (works on clicks, drags, `verify_region`, and zoomed `snap`/`img_for_ai`). Pass `return_image=true` whenever calling `snap()`/`img_for_ai()` to inspect a preview; leave `false` for non-visual scripts.
 - Shapes: `rect={x,y,w,h}`; `region=[x,y,w,h]`; `snap`/`win_click`/`click_text`/`win_press` include `popups:[{hwnd,hwnd_hex,title,class_name,rect,kind}]` when menus/dialogs appear; `find_text` returns `{matches:[{text,bbox,center}],coord_space:"window_physical",timed_out?}`; `ui_tree` returns a flat list of node dicts (use `.get()` on optional fields). Capture/preview/window dicts work directly for `img_id`, `view`, `target`, and `hwnd`.
 
 Functions (28):
 - `win_list(title=None, class_name=None, process=None, visible_only=True, pid=None, minimal=False)`
-- `win_info(hwnd)` | `win_children(hwnd, max_depth=4, visible_only=True, min_size=10)` | `win_focus(hwnd)`
+- `win_info(hwnd)` | `win_children(hwnd, max_depth=4, visible_only=True, min_size=10)` | `win_focus(hwnd, sticky=True)`
 - `wait_for_window(title=None, class_name=None, process=None, pid=None, exclude_hwnd=None, gone=False, timeout_ms=5000)`
 - `app_launch(target, args=None, cwd=None, wait_window=True, title_hint=None, timeout_ms=10000)`
-- `snap(hwnd, region=None, max_dim=960, path=None, overwrite=False, view=None)`
+- `snap(hwnd, region=None, max_dim=960, path=None, overwrite=False, view=None, grid=False)`
 - `win_capture(hwnd, region=None, client_only=False, method="auto")` | `img_save(img_id, path=None, region=None, overwrite=False)`
-- `img_for_ai(img_id, region=None, max_dim=960, path=None, summary=None, overwrite=False, view=None)` | `img_pixel(img_id, x, y)`
+- `img_for_ai(img_id, region=None, max_dim=960, path=None, summary=None, overwrite=False, view=None, grid=False)` | `img_pixel(img_id, x, y)`
 - `img_diff(img_a, img_b, region=None, threshold=12)` | `img_ocr(img_id, region=None, lang=None)`
 - `find_text(target, text, region=None, lang=None, exact=False, timeout_ms=0, view=None)` (`window_physical` coords)
 - `img_find_color(img_id, rgb, tolerance=15, region=None, min_pixels=1, max_clusters=10, merge_distance=0)` (`rgb=[r,g,b]` or `"#RRGGBB"`)

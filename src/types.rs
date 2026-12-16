@@ -379,6 +379,8 @@ pub struct PreviewInfo {
     pub trusted_for_background: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub popups: Vec<PopupInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_step: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -639,6 +641,7 @@ mod tests {
             method: "synthetic".into(),
             trusted_for_background: true,
             popups: Vec::new(),
+            grid_step: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("base64_png").is_none());

@@ -188,6 +188,7 @@ pub(crate) fn dispatch(
             let path = ext.opt_str("path")?;
             let overwrite = ext.default_bool("overwrite")?;
             let view = ext.opt_view_id("view")?;
+            let grid = ext.default_grid("grid")?;
             ext.finish()?;
             let mapped_region = if let Some(ref vid) = view {
                 Some(views.view_rect_to_physical(vid, Some(hwnd), region)?)
@@ -209,7 +210,7 @@ pub(crate) fn dispatch(
             } else {
                 mapped_region
             };
-            let mut preview = image_store::img_for_ai_with_options(
+            let mut preview = image_store::img_for_ai_with_grid(
                 images,
                 views,
                 &cap.img_id,
@@ -220,6 +221,7 @@ pub(crate) fn dispatch(
                 overwrite,
                 Some(storage_ctx.previews_dir),
                 Some(storage_ctx.allowed_roots),
+                grid,
             )?;
             let popups = win32_window::list_popups_for_window(hwnd);
             if !popups.is_empty() {
@@ -276,6 +278,7 @@ pub(crate) fn dispatch(
             let summary = ext.opt_str("summary")?;
             let overwrite = ext.default_bool("overwrite")?;
             let view = ext.opt_view_id("view")?;
+            let grid = ext.default_grid("grid")?;
             ext.finish()?;
             let effective_region = if let Some(ref vid) = view {
                 let img = images.get(&img_id)?;
@@ -296,7 +299,7 @@ pub(crate) fn dispatch(
             } else {
                 region
             };
-            let preview = image_store::img_for_ai_with_options(
+            let preview = image_store::img_for_ai_with_grid(
                 images,
                 views,
                 &img_id,
@@ -307,6 +310,7 @@ pub(crate) fn dispatch(
                 overwrite,
                 Some(storage_ctx.previews_dir),
                 Some(storage_ctx.allowed_roots),
+                grid,
             )?;
             serialize_to_json(&preview)
         }

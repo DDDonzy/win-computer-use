@@ -9,16 +9,18 @@ pub use keys::{
 };
 pub use release_guard::InputReleaseGuard;
 pub use takeover::{
-    SendInputFailure, Tier3ProcessMutex, TurnCleanupReport, TurnInputLease, check_esc_key,
-    dispatch_send_input, is_emergency_stopped, is_esc_suppressed, reset_emergency_stop,
+    SendInputFailure, SessionInputPrefs, Tier3ProcessMutex, TurnCleanupReport, TurnInputLease,
+    check_esc_key, dispatch_send_input, is_emergency_stopped, is_esc_suppressed,
+    reset_emergency_stop, window_class_prefers_foreground,
 };
 
 use crate::error::{AppError, AppResult};
 use crate::platform::window::{OcclusionState, check_input_occlusion, hwnd_from_isize, win_guard};
 use crate::types::{ActionResult, CancelToken, Rect, format_hwnd};
 use keys::{
-    button_dblclk_msg, button_msgs, is_alt_vk, make_key_input, make_mouse_input,
-    make_unicode_input, mk_modifier_flags, sendinput_mouse_flags,
+    TypedCharPlan, button_dblclk_msg, button_msgs, is_alt_vk, is_caps_lock_on,
+    keyboard_layout_for_thread, make_key_input, make_mouse_input, make_unicode_input,
+    mk_modifier_flags, plan_typed_text, sendinput_mouse_flags,
 };
 use release_guard::HeldInputEntry;
 use std::time::{Duration, Instant};
@@ -30,7 +32,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MapVirtualKeyW, VIRTUAL_KEY, VK_CONTROL,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MapVirtualKeyW, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
@@ -2109,22 +2111,88 @@ pub fn win_type_with_context(
         cleanup_sink.extend(errs.iter().cloned());
         return Err(append_cleanup_to_err(err, &errs));
     }
+
+    let target_tid = unsafe { GetWindowThreadProcessId(h, None) };
+    let hkl = keyboard_layout_for_thread(target_tid);
+    let caps_on = is_caps_lock_on();
+    let plans = plan_typed_text(text, hkl, caps_on);
     let mut release_guard = InputReleaseGuard::new();
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let mut inputs = Vec::with_capacity(units.len() * 2);
-    for &unit in &units {
-        inputs.push(make_unicode_input(unit, false));
-        inputs.push(make_unicode_input(unit, true));
-    }
-    if let Err(fail) = dispatch_send_input(&inputs) {
-        if fail.sent % 2 == 1 {
-            release_guard.record_tier3_unicode(units[fail.sent / 2]);
+    let total_plans = plans.len();
+    let mut vk_count = 0usize;
+    let mut unicode_count = 0usize;
+
+    for (idx, plan) in plans.into_iter().enumerate() {
+        if let Err(err) = ensure_not_stopped_with_cancel(deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
         }
-        let mut errs = release_guard.release_all();
-        errs.extend(guard.finish());
-        cleanup_sink.extend(errs.iter().cloned());
-        return Err(fail.into_app_error(&errs));
+
+        match plan {
+            TypedCharPlan::Vk { vk, shift } => {
+                vk_count += 1;
+                if shift {
+                    if let Err(fail) = dispatch_send_input(&[make_key_input(VK_SHIFT, false)]) {
+                        let mut errs = release_guard.release_all();
+                        errs.extend(guard.finish());
+                        cleanup_sink.extend(errs.iter().cloned());
+                        return Err(fail.into_app_error(&errs));
+                    }
+                    release_guard.record_tier3_key(VK_SHIFT.0);
+                }
+                let key_pair = [make_key_input(vk, false), make_key_input(vk, true)];
+                if let Err(fail) = dispatch_send_input(&key_pair) {
+                    if fail.sent == 1 {
+                        release_guard.record_tier3_key(vk.0);
+                    }
+                    let mut errs = release_guard.release_all();
+                    errs.extend(guard.finish());
+                    cleanup_sink.extend(errs.iter().cloned());
+                    return Err(fail.into_app_error(&errs));
+                }
+                if shift {
+                    if let Err(fail) = dispatch_send_input(&[make_key_input(VK_SHIFT, true)]) {
+                        let mut errs = release_guard.release_all();
+                        errs.extend(guard.finish());
+                        cleanup_sink.extend(errs.iter().cloned());
+                        return Err(fail.into_app_error(&errs));
+                    }
+                    release_guard.mark_key_released(VK_SHIFT.0);
+                }
+            }
+            TypedCharPlan::Unicode(units) => {
+                unicode_count += 1;
+                let mut inputs = Vec::with_capacity(units.len() * 2);
+                for &unit in &units {
+                    inputs.push(make_unicode_input(unit, false));
+                    inputs.push(make_unicode_input(unit, true));
+                }
+                if let Err(fail) = dispatch_send_input(&inputs) {
+                    if fail.sent % 2 == 1 {
+                        release_guard.record_tier3_unicode(units[fail.sent / 2]);
+                    }
+                    let mut errs = release_guard.release_all();
+                    errs.extend(guard.finish());
+                    cleanup_sink.extend(errs.iter().cloned());
+                    return Err(fail.into_app_error(&errs));
+                }
+            }
+        }
+
+        // Brief inter-character pacing on multi-char text prevents polled GPU/custom event
+        // loops (e.g. Blender GHOST) from coalescing or dropping rapid adjacent digits/chars.
+        if idx + 1 < total_plans
+            && total_plans <= 128
+            && let Err(err) = sleep_checking_esc_and_cancel(2, deadline, cancel)
+        {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
     }
+
     if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
         let errs = guard.finish();
         cleanup_sink.extend(errs.iter().cloned());
@@ -2133,6 +2201,17 @@ pub fn win_type_with_context(
     let takeover_ms = guard.elapsed_ms();
     let cleanup_errors = guard.finish();
     cleanup_sink.extend(cleanup_errors.iter().cloned());
+
+    let detail_str = if unicode_count == 0 && vk_count > 0 {
+        format!("chars={} vk={vk_count}", text.chars().count())
+    } else if vk_count > 0 {
+        format!(
+            "chars={} vk={vk_count} unicode={unicode_count}",
+            text.chars().count()
+        )
+    } else {
+        format!("chars={}", text.chars().count())
+    };
 
     Ok(ActionResult {
         ok: true,
@@ -2144,10 +2223,7 @@ pub fn win_type_with_context(
         takeover_ms,
         x: None,
         y: None,
-        detail: append_cleanup_to_detail(
-            Some(format!("chars={}", text.chars().count())),
-            &cleanup_errors,
-        ),
+        detail: append_cleanup_to_detail(Some(detail_str), &cleanup_errors),
         verified: None,
         changed_pixels: None,
         popups: Vec::new(),

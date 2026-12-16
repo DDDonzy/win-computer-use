@@ -5,7 +5,7 @@ pub mod window;
 
 use crate::error::{AppError, AppResult};
 use crate::platform::{
-    input::{InputMode, TurnInputLease},
+    input::{InputMode, SessionInputPrefs, TurnInputLease},
     overlay,
     uia::UiaClient,
     window::{hwnd_from_isize, rect_from_win32},
@@ -269,6 +269,7 @@ pub(crate) fn dispatch_host_call(
     stdout_buf: &SharedStdoutBuffer,
     images: &mut ImageRegistry,
     views: &mut ViewRegistry,
+    input_prefs: &mut SessionInputPrefs,
     uia: &UiaClient,
 ) -> AppResult<Value> {
     turn_lease.check_mouse_hold_timeout(&mut exec_state.cleanup_errors)?;
@@ -304,6 +305,7 @@ pub(crate) fn dispatch_host_call(
             telemetry,
             exec_state,
             turn_lease,
+            input_prefs,
         ),
 
         HostFunction::Snap
@@ -353,6 +355,7 @@ pub(crate) fn dispatch_host_call(
             stdout_buf,
             images,
             views,
+            input_prefs,
             uia,
         ),
 

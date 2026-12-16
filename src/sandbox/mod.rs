@@ -6,7 +6,7 @@ pub mod registry;
 use crate::config::{MAX_INLINE_IMAGES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, RuntimeConfig};
 use crate::error::{AppError, AppResult};
 use crate::platform::{
-    input::TurnInputLease,
+    input::{SessionInputPrefs, TurnInputLease},
     overlay::{self, ActiveTaskGuard},
     uia::UiaClient,
 };
@@ -651,6 +651,7 @@ pub struct SandboxSession {
     vm: Option<PyVmActor>,
     images: ImageRegistry,
     views: ViewRegistry,
+    input_prefs: SessionInputPrefs,
     session_dir: SessionTempDir,
     uia: UiaClient,
     exec_count: u64,
@@ -676,6 +677,7 @@ impl SandboxSession {
             config: cfg,
             images: ImageRegistry::new(),
             views: ViewRegistry::new(),
+            input_prefs: SessionInputPrefs::new(),
             session_dir,
             uia,
             exec_count: 0,
@@ -723,6 +725,7 @@ impl SandboxSession {
         }
         self.images.clear();
         self.views.clear();
+        self.input_prefs.clear();
         if let Ok(fresh_dir) = SessionTempDir::new() {
             let old_dir = std::mem::replace(&mut self.session_dir, fresh_dir);
             drop(old_dir);
@@ -870,6 +873,7 @@ impl SandboxSession {
         let vm_actor = self.vm.as_ref().expect("VM actor initialized above");
         let images = &mut self.images;
         let views = &mut self.views;
+        let input_prefs = &mut self.input_prefs;
         let uia = &self.uia;
         let code = &args.code;
         let _active_task_guard = ActiveTaskGuard::enter(cancel.clone());
@@ -903,6 +907,7 @@ impl SandboxSession {
                 &mut abort_msg,
                 images,
                 views,
+                input_prefs,
                 uia,
             )
         }));
@@ -1143,6 +1148,7 @@ fn run_vm_loop(
     abort_msg: &mut Option<String>,
     images: &mut ImageRegistry,
     views: &mut ViewRegistry,
+    input_prefs: &mut SessionInputPrefs,
     uia: &UiaClient,
 ) -> VmLoopOutcome {
     vm_actor.stdout_buf.reset();
@@ -1302,6 +1308,7 @@ fn run_vm_loop(
                     &vm_actor.stdout_buf,
                     images,
                     views,
+                    input_prefs,
                     uia,
                 );
 

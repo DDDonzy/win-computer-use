@@ -3,6 +3,7 @@ pub use crate::config::{
 };
 use crate::error::{AppError, AppResult};
 use crate::types::{PopupInfo, PreviewInfo, Rect, StoredImageSummary, format_hwnd};
+use crate::vision::grid::{GridOption, draw_coordinate_grid, resolve_grid_step};
 pub use crate::vision::image::{CaptureSource, NewImageParams, PreviewView, StoredImage};
 use crate::vision::ops::{bilinear_resize_rgba, crop_rgba_slice, resolve_region};
 use base64::Engine as _;
@@ -544,6 +545,12 @@ impl ViewRegistry {
         }
     }
 
+    pub fn attach_last_pending_grid_step(&mut self, grid_step: Option<u32>) {
+        if let Some((info, _)) = self.pending_previews.last_mut() {
+            info.grid_step = grid_step;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn register_preview(
         &mut self,
@@ -705,6 +712,7 @@ impl ViewRegistry {
             method: img.source.method.clone(),
             trusted_for_background: img.source.trusted_for_background,
             popups: Vec::new(),
+            grid_step: None,
         };
         self.pending_previews.push((info.clone(), png_bytes));
         Ok(info)
@@ -1176,6 +1184,35 @@ pub fn img_for_ai_with_options(
     default_dir: Option<&Path>,
     allowed_roots: Option<&[PathBuf]>,
 ) -> AppResult<PreviewInfo> {
+    img_for_ai_with_grid(
+        store,
+        views,
+        img_id,
+        region,
+        max_dim,
+        path,
+        summary,
+        overwrite,
+        default_dir,
+        allowed_roots,
+        GridOption::Off,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn img_for_ai_with_grid(
+    store: &ImageRegistry,
+    views: &mut ViewRegistry,
+    img_id: &str,
+    region: Option<Rect>,
+    max_dim: u32,
+    path: Option<&str>,
+    summary: Option<&str>,
+    overwrite: bool,
+    default_dir: Option<&Path>,
+    allowed_roots: Option<&[PathBuf]>,
+    grid: GridOption,
+) -> AppResult<PreviewInfo> {
     if max_dim == 0 {
         return Err(AppError::invalid_arg("max_dim must be greater than 0"));
     }
@@ -1191,26 +1228,32 @@ pub fn img_for_ai_with_options(
             )?)
         };
 
-    let (out_w, out_h, out_rgba): (u32, u32, std::borrow::Cow<'_, [u8]>) = if rw.max(rh) > max_dim {
-        let (dw, dh) = if rw >= rh {
-            let scaled_h = ((rh as f64) * (max_dim as f64) / (rw as f64))
-                .round()
-                .max(1.0) as u32;
-            (max_dim, scaled_h)
+    let (out_w, out_h, mut out_rgba): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+        if rw.max(rh) > max_dim {
+            let (dw, dh) = if rw >= rh {
+                let scaled_h = ((rh as f64) * (max_dim as f64) / (rw as f64))
+                    .round()
+                    .max(1.0) as u32;
+                (max_dim, scaled_h)
+            } else {
+                let scaled_w = ((rw as f64) * (max_dim as f64) / (rh as f64))
+                    .round()
+                    .max(1.0) as u32;
+                (scaled_w, max_dim)
+            };
+            (
+                dw,
+                dh,
+                std::borrow::Cow::Owned(bilinear_resize_rgba(&roi_rgba, rw, rh, dw, dh)),
+            )
         } else {
-            let scaled_w = ((rw as f64) * (max_dim as f64) / (rh as f64))
-                .round()
-                .max(1.0) as u32;
-            (scaled_w, max_dim)
+            (rw, rh, roi_rgba)
         };
-        (
-            dw,
-            dh,
-            std::borrow::Cow::Owned(bilinear_resize_rgba(&roi_rgba, rw, rh, dw, dh)),
-        )
-    } else {
-        (rw, rh, roi_rgba)
-    };
+
+    let applied_grid_step = resolve_grid_step(out_w, out_h, grid);
+    if let Some(step) = applied_grid_step {
+        draw_coordinate_grid(out_rgba.to_mut(), out_w, out_h, step);
+    }
 
     let want_png = path
         .map(str::trim)
@@ -1259,7 +1302,7 @@ pub fn img_for_ai_with_options(
 
     let summary_text = summary.map(str::to_owned).unwrap_or_default();
 
-    views.register_preview_with_image_bytes(
+    let mut preview = views.register_preview_with_image_bytes(
         img,
         rx,
         ry,
@@ -1271,7 +1314,12 @@ pub fn img_for_ai_with_options(
         summary_text,
         mime_type,
         encoded_bytes,
-    )
+    )?;
+    if applied_grid_step.is_some() {
+        preview.grid_step = applied_grid_step;
+        views.attach_last_pending_grid_step(applied_grid_step);
+    }
+    Ok(preview)
 }
 
 /// Encodes raw PNG file bytes into base64 string.

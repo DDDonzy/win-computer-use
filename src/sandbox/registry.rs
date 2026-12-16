@@ -84,6 +84,7 @@ pub enum ParamType {
     Rect,
     Rgb,
     StrList,
+    Grid,
 }
 
 impl ParamType {
@@ -102,6 +103,7 @@ impl ParamType {
             Self::Rect => "rect",
             Self::Rgb => "rgb",
             Self::StrList => "list[str]",
+            Self::Grid => "bool|u32",
         }
     }
 }
@@ -313,8 +315,16 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::WinFocus,
         name: "win_focus",
         group: "window",
-        summary: "Restore if minimized and bring target window to foreground focus (use only when background mode has no effect or restoring a minimized window).",
-        params: &[req("hwnd", ParamType::Hwnd, "Target window HWND.")],
+        summary: "Restore if minimized and bring target window to foreground focus; keeps sticky foreground across turns when sticky=True.",
+        params: &[
+            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            opt(
+                "sticky",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Keep foreground focus on this window across turns instead of restoring prior foreground on turn exit.",
+            ),
+        ],
         returns: "bool",
     },
     HostFnSpec {
@@ -461,8 +471,14 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Optional preview dict or view_id to interpret region in preview coords (or reuse its crop if region is None).",
             ),
+            opt(
+                "grid",
+                ParamType::Grid,
+                DefaultValue::Bool(false),
+                "Overlay coordinate ruler & subtle grid in preview pixel coords (True=auto 50/100/200px spacing, or int step 20..=2000; does not alter stored 1:1 image).",
+            ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
     },
     HostFnSpec {
         func: HostFunction::WinCapture,
@@ -571,8 +587,14 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Optional preview dict or view_id to interpret region in preview coords (or reuse its crop if region is None).",
             ),
+            opt(
+                "grid",
+                ParamType::Grid,
+                DefaultValue::Bool(false),
+                "Overlay coordinate ruler & subtle grid in preview pixel coords (True=auto 50/100/200px spacing, or int step 20..=2000; does not alter stored 1:1 image).",
+            ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
     },
     // Pure-Rust Vision & OCR
     HostFnSpec {
@@ -1313,7 +1335,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::WinType,
         name: "win_type",
         group: "input",
-        summary: "Type a Unicode text string into target window via Tier 2 WM_CHAR or Tier 3 SendInput.",
+        summary: "Type a text string into target window via Tier 2 WM_CHAR or Tier 3 SendInput (physical VK+scancode for ASCII, KEYEVENTF_UNICODE for non-ASCII, or private clipboard paste).",
         params: &[
             req("hwnd", ParamType::Hwnd, "Target window HWND."),
             req("text", ParamType::Str, "Text string to type."),
@@ -1428,6 +1450,7 @@ mod tests {
                     match (p.ty, p.default) {
                         (_, DefaultValue::None)
                         | (ParamType::Bool, DefaultValue::Bool(_))
+                        | (ParamType::Grid, DefaultValue::Bool(_))
                         | (ParamType::I32, DefaultValue::I32(_))
                         | (ParamType::U32, DefaultValue::U32(_))
                         | (ParamType::U64, DefaultValue::U64(_))

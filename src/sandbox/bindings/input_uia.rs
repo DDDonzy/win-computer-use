@@ -1,7 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::platform::{
     capture,
-    input::{self, InputMode, TurnInputLease},
+    input::{self, InputMode, SessionInputPrefs, TurnInputLease},
     uia::UiaClient,
     window::{diff_new_popups, list_popups_for_window},
 };
@@ -179,6 +179,55 @@ fn wait_post_action(
     )
 }
 
+fn resolve_effective_input_mode(
+    parsed_mode: InputMode,
+    hwnd: isize,
+    no_foreground: bool,
+    input_prefs: &mut SessionInputPrefs,
+    turn_lease: &mut TurnInputLease,
+) -> (InputMode, &'static str, bool) {
+    match parsed_mode {
+        InputMode::Background => (InputMode::Background, "background", false),
+        InputMode::Foreground => {
+            input_prefs.record_explicit_foreground(hwnd);
+            turn_lease.set_keep_focus(input_prefs.should_keep_focus(hwnd));
+            (InputMode::Foreground, "foreground", false)
+        }
+        InputMode::Auto => {
+            let (eff, adaptive_fg) = input_prefs.resolve_auto_mode(hwnd, no_foreground);
+            if adaptive_fg {
+                turn_lease.set_keep_focus(true);
+                (eff, "foreground", true)
+            } else {
+                turn_lease.set_keep_focus(input_prefs.should_keep_focus(hwnd));
+                (InputMode::Auto, "auto", false)
+            }
+        }
+    }
+}
+
+fn tag_adaptive_fg(res: &mut ActionResult, adaptive_fg: bool) {
+    if adaptive_fg {
+        match res.detail {
+            Some(ref mut d) if !d.is_empty() => d.push_str("; adaptive_fg=true"),
+            _ => res.detail = Some("adaptive_fg=true".to_string()),
+        }
+    }
+}
+
+fn clear_sticky_if_foreground_lost<T>(
+    res: AppResult<T>,
+    hwnd: isize,
+    input_prefs: &mut SessionInputPrefs,
+) -> AppResult<T> {
+    if let Err(ref err) = res
+        && err.code == "foreground_lost"
+    {
+        input_prefs.on_foreground_lost(hwnd);
+    }
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     func: HostFunction,
@@ -195,6 +244,7 @@ pub(crate) fn dispatch(
     stdout_buf: &SharedStdoutBuffer,
     images: &mut ImageRegistry,
     views: &ViewRegistry,
+    input_prefs: &mut SessionInputPrefs,
     uia: &UiaClient,
 ) -> AppResult<Value> {
     match func {
@@ -323,8 +373,15 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
+            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                parsed_mode,
+                hwnd,
+                no_foreground,
+                input_prefs,
+                turn_lease,
+            );
             let [px, py] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, parsed_mode)?;
+                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, effective_mode)?;
             let phys_verify =
                 resolve_verify_region_with_view(views, view.as_deref(), hwnd, verify_region)?;
             let baseline = capture_verify_baseline(
@@ -337,20 +394,25 @@ pub(crate) fn dispatch(
             let before_popups = list_popups_for_window(hwnd);
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
-            let mut res = input::win_click_with_context(
+            let mut res = clear_sticky_if_foreground_lost(
+                input::win_click_with_context(
+                    hwnd,
+                    px,
+                    py,
+                    &button,
+                    clicks,
+                    effective_mode_str,
+                    modifiers.as_deref(),
+                    expected_title.as_deref(),
+                    Some(deadline),
+                    Some(cancel),
+                    Some(turn_lease),
+                    &mut exec_state.cleanup_errors,
+                ),
                 hwnd,
-                px,
-                py,
-                &button,
-                clicks,
-                &mode,
-                modifiers.as_deref(),
-                expected_title.as_deref(),
-                Some(deadline),
-                Some(cancel),
-                Some(turn_lease),
-                &mut exec_state.cleanup_errors,
+                input_prefs,
             )?;
+            tag_adaptive_fg(&mut res, adaptive_fg);
             record_action_telemetry(telemetry, exec_state, &res);
 
             if let Some(ref base) = baseline {
@@ -365,19 +427,23 @@ pub(crate) fn dispatch(
                 )?;
                 if !verified && parsed_mode == InputMode::Auto && res.tier == 2 && !no_foreground {
                     esc_guard.check_not_aborted()?;
-                    res = input::win_click_with_context(
+                    res = clear_sticky_if_foreground_lost(
+                        input::win_click_with_context(
+                            hwnd,
+                            px,
+                            py,
+                            &button,
+                            clicks,
+                            "foreground",
+                            modifiers.as_deref(),
+                            expected_title.as_deref(),
+                            Some(deadline),
+                            Some(cancel),
+                            Some(turn_lease),
+                            &mut exec_state.cleanup_errors,
+                        ),
                         hwnd,
-                        px,
-                        py,
-                        &button,
-                        clicks,
-                        "foreground",
-                        modifiers.as_deref(),
-                        expected_title.as_deref(),
-                        Some(deadline),
-                        Some(cancel),
-                        Some(turn_lease),
-                        &mut exec_state.cleanup_errors,
+                        input_prefs,
                     )?;
                     record_action_telemetry(telemetry, exec_state, &res);
                     let (fg_verified, fg_changed) = poll_verify_change(
@@ -391,6 +457,10 @@ pub(crate) fn dispatch(
                     )?;
                     verified = fg_verified;
                     changed_px = fg_changed;
+                    if fg_verified {
+                        input_prefs.record_foreground_fallback(hwnd);
+                        turn_lease.set_keep_focus(true);
+                    }
                 }
                 res.verified = Some(verified);
                 res.changed_pixels = Some(changed_px);
@@ -468,22 +538,34 @@ pub(crate) fn dispatch(
             };
             let [px, py] = chosen.center;
             let before_popups = list_popups_for_window(hwnd);
+            let (_, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                parsed_mode,
+                hwnd,
+                no_foreground,
+                input_prefs,
+                turn_lease,
+            );
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
-            let mut res = input::win_click_with_context(
+            let mut res = clear_sticky_if_foreground_lost(
+                input::win_click_with_context(
+                    hwnd,
+                    px,
+                    py,
+                    &button,
+                    clicks,
+                    effective_mode_str,
+                    modifiers.as_deref(),
+                    None,
+                    Some(deadline),
+                    Some(cancel),
+                    Some(turn_lease),
+                    &mut exec_state.cleanup_errors,
+                ),
                 hwnd,
-                px,
-                py,
-                &button,
-                clicks,
-                &mode,
-                modifiers.as_deref(),
-                None,
-                Some(deadline),
-                Some(cancel),
-                Some(turn_lease),
-                &mut exec_state.cleanup_errors,
+                input_prefs,
             )?;
+            tag_adaptive_fg(&mut res, adaptive_fg);
             record_action_telemetry(telemetry, exec_state, &res);
             wait_post_action(
                 wait_ms,
@@ -524,24 +606,36 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
+            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                parsed_mode,
+                hwnd,
+                no_foreground,
+                input_prefs,
+                turn_lease,
+            );
             let [px, py] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, parsed_mode)?;
+                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, effective_mode)?;
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
-            let res = input::win_mouse_with_context(
+            let mut res = clear_sticky_if_foreground_lost(
+                input::win_mouse_with_context(
+                    hwnd,
+                    px,
+                    py,
+                    &action,
+                    &button,
+                    effective_mode_str,
+                    modifiers.as_deref(),
+                    expected_title.as_deref(),
+                    Some(deadline),
+                    Some(cancel),
+                    turn_lease,
+                    &mut exec_state.cleanup_errors,
+                ),
                 hwnd,
-                px,
-                py,
-                &action,
-                &button,
-                &mode,
-                modifiers.as_deref(),
-                expected_title.as_deref(),
-                Some(deadline),
-                Some(cancel),
-                turn_lease,
-                &mut exec_state.cleanup_errors,
+                input_prefs,
             )?;
+            tag_adaptive_fg(&mut res, adaptive_fg);
             record_action_telemetry(telemetry, exec_state, &res);
             wait_post_action(
                 wait_ms,
@@ -583,10 +677,17 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
+            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                parsed_mode,
+                hwnd,
+                no_foreground,
+                input_prefs,
+                turn_lease,
+            );
             let [px1, py1] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x1_f, y1_f, parsed_mode)?;
+                resolve_point_with_view(views, view.as_deref(), hwnd, x1_f, y1_f, effective_mode)?;
             let [px2, py2] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x2_f, y2_f, parsed_mode)?;
+                resolve_point_with_view(views, view.as_deref(), hwnd, x2_f, y2_f, effective_mode)?;
             let phys_verify =
                 resolve_verify_region_with_view(views, view.as_deref(), hwnd, verify_region)?;
             let baseline = capture_verify_baseline(
@@ -598,23 +699,28 @@ pub(crate) fn dispatch(
             )?;
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
-            let mut res = input::win_drag_with_context(
+            let mut res = clear_sticky_if_foreground_lost(
+                input::win_drag_with_context(
+                    hwnd,
+                    px1,
+                    py1,
+                    px2,
+                    py2,
+                    &button,
+                    steps,
+                    step_delay_ms,
+                    effective_mode_str,
+                    modifiers.as_deref(),
+                    expected_title.as_deref(),
+                    Some(deadline),
+                    Some(cancel),
+                    Some(turn_lease),
+                    &mut exec_state.cleanup_errors,
+                ),
                 hwnd,
-                px1,
-                py1,
-                px2,
-                py2,
-                &button,
-                steps,
-                step_delay_ms,
-                &mode,
-                modifiers.as_deref(),
-                expected_title.as_deref(),
-                Some(deadline),
-                Some(cancel),
-                Some(turn_lease),
-                &mut exec_state.cleanup_errors,
+                input_prefs,
             )?;
+            tag_adaptive_fg(&mut res, adaptive_fg);
             record_action_telemetry(telemetry, exec_state, &res);
 
             if let Some(ref base) = baseline {
@@ -629,22 +735,26 @@ pub(crate) fn dispatch(
                 )?;
                 if !verified && parsed_mode == InputMode::Auto && res.tier == 2 && !no_foreground {
                     esc_guard.check_not_aborted()?;
-                    res = input::win_drag_with_context(
+                    res = clear_sticky_if_foreground_lost(
+                        input::win_drag_with_context(
+                            hwnd,
+                            px1,
+                            py1,
+                            px2,
+                            py2,
+                            &button,
+                            steps,
+                            step_delay_ms,
+                            "foreground",
+                            modifiers.as_deref(),
+                            expected_title.as_deref(),
+                            Some(deadline),
+                            Some(cancel),
+                            Some(turn_lease),
+                            &mut exec_state.cleanup_errors,
+                        ),
                         hwnd,
-                        px1,
-                        py1,
-                        px2,
-                        py2,
-                        &button,
-                        steps,
-                        step_delay_ms,
-                        "foreground",
-                        modifiers.as_deref(),
-                        expected_title.as_deref(),
-                        Some(deadline),
-                        Some(cancel),
-                        Some(turn_lease),
-                        &mut exec_state.cleanup_errors,
+                        input_prefs,
                     )?;
                     record_action_telemetry(telemetry, exec_state, &res);
                     let (fg_verified, fg_changed) = poll_verify_change(
@@ -658,6 +768,10 @@ pub(crate) fn dispatch(
                     )?;
                     verified = fg_verified;
                     changed_px = fg_changed;
+                    if fg_verified {
+                        input_prefs.record_foreground_fallback(hwnd);
+                        turn_lease.set_keep_focus(true);
+                    }
                 }
                 res.verified = Some(verified);
                 res.changed_pixels = Some(changed_px);
@@ -690,23 +804,35 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
+            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                parsed_mode,
+                hwnd,
+                no_foreground,
+                input_prefs,
+                turn_lease,
+            );
             let [px, py] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, parsed_mode)?;
+                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, effective_mode)?;
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
-            let res = input::win_scroll_with_context(
+            let mut res = clear_sticky_if_foreground_lost(
+                input::win_scroll_with_context(
+                    hwnd,
+                    px,
+                    py,
+                    delta_y,
+                    delta_x,
+                    effective_mode_str,
+                    expected_title.as_deref(),
+                    Some(deadline),
+                    Some(cancel),
+                    Some(turn_lease),
+                    &mut exec_state.cleanup_errors,
+                ),
                 hwnd,
-                px,
-                py,
-                delta_y,
-                delta_x,
-                &mode,
-                expected_title.as_deref(),
-                Some(deadline),
-                Some(cancel),
-                Some(turn_lease),
-                &mut exec_state.cleanup_errors,
+                input_prefs,
             )?;
+            tag_adaptive_fg(&mut res, adaptive_fg);
             telemetry.actions_count += 1;
             if res.takeover_used {
                 telemetry.takeover_used = true;
@@ -743,6 +869,13 @@ pub(crate) fn dispatch(
                     ));
                 }
             }
+            let (_, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                parsed_mode,
+                hwnd,
+                no_foreground,
+                input_prefs,
+                turn_lease,
+            );
             let baseline = capture_verify_baseline(
                 hwnd,
                 verify_region,
@@ -753,17 +886,22 @@ pub(crate) fn dispatch(
             let before_popups = list_popups_for_window(hwnd);
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
-            let mut res = input::win_press_with_context(
+            let mut res = clear_sticky_if_foreground_lost(
+                input::win_press_with_context(
+                    hwnd,
+                    &keys,
+                    effective_mode_str,
+                    force_ime_off,
+                    expected_title.as_deref(),
+                    Some(deadline),
+                    Some(cancel),
+                    Some(turn_lease),
+                    &mut exec_state.cleanup_errors,
+                ),
                 hwnd,
-                &keys,
-                &mode,
-                force_ime_off,
-                expected_title.as_deref(),
-                Some(deadline),
-                Some(cancel),
-                Some(turn_lease),
-                &mut exec_state.cleanup_errors,
+                input_prefs,
             )?;
+            tag_adaptive_fg(&mut res, adaptive_fg);
             record_action_telemetry(telemetry, exec_state, &res);
 
             if let Some(ref base) = baseline {
@@ -778,16 +916,20 @@ pub(crate) fn dispatch(
                 )?;
                 if !verified && parsed_mode == InputMode::Auto && res.tier == 2 && !no_foreground {
                     esc_guard.check_not_aborted()?;
-                    res = input::win_press_with_context(
+                    res = clear_sticky_if_foreground_lost(
+                        input::win_press_with_context(
+                            hwnd,
+                            &keys,
+                            "foreground",
+                            force_ime_off,
+                            expected_title.as_deref(),
+                            Some(deadline),
+                            Some(cancel),
+                            Some(turn_lease),
+                            &mut exec_state.cleanup_errors,
+                        ),
                         hwnd,
-                        &keys,
-                        "foreground",
-                        force_ime_off,
-                        expected_title.as_deref(),
-                        Some(deadline),
-                        Some(cancel),
-                        Some(turn_lease),
-                        &mut exec_state.cleanup_errors,
+                        input_prefs,
                     )?;
                     record_action_telemetry(telemetry, exec_state, &res);
                     let (fg_verified, fg_changed) = poll_verify_change(
@@ -801,6 +943,10 @@ pub(crate) fn dispatch(
                     )?;
                     verified = fg_verified;
                     changed_px = fg_changed;
+                    if fg_verified {
+                        input_prefs.record_foreground_fallback(hwnd);
+                        turn_lease.set_keep_focus(true);
+                    }
                 }
                 res.verified = Some(verified);
                 res.changed_pixels = Some(changed_px);
@@ -834,20 +980,32 @@ pub(crate) fn dispatch(
                     "win_type foreground takeover is disabled because --no-foreground is active",
                 ));
             }
+            let (_, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                parsed_mode,
+                hwnd,
+                no_foreground,
+                input_prefs,
+                turn_lease,
+            );
             esc_guard.check_not_aborted()?;
             mark_effects_possible(exec_state);
-            let res = input::win_type_with_context(
+            let mut res = clear_sticky_if_foreground_lost(
+                input::win_type_with_context(
+                    hwnd,
+                    &text,
+                    effective_mode_str,
+                    force_ime_off,
+                    paste,
+                    expected_title.as_deref(),
+                    Some(deadline),
+                    Some(cancel),
+                    Some(turn_lease),
+                    &mut exec_state.cleanup_errors,
+                ),
                 hwnd,
-                &text,
-                &mode,
-                force_ime_off,
-                paste,
-                expected_title.as_deref(),
-                Some(deadline),
-                Some(cancel),
-                Some(turn_lease),
-                &mut exec_state.cleanup_errors,
+                input_prefs,
             )?;
+            tag_adaptive_fg(&mut res, adaptive_fg);
             telemetry.actions_count += 1;
             if res.takeover_used {
                 telemetry.takeover_used = true;

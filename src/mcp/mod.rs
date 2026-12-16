@@ -669,6 +669,7 @@ mod tests {
                     method: "print_window".into(),
                     trusted_for_background: true,
                     popups: Vec::new(),
+                    grid_step: None,
                 },
                 PreviewInfo {
                     view_id: "view_2".into(),
@@ -688,6 +689,7 @@ mod tests {
                     method: "screen_bitblt".into(),
                     trusted_for_background: false,
                     popups: Vec::new(),
+                    grid_step: None,
                 },
             ],
             telemetry: Telemetry {

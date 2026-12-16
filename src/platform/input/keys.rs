@@ -1,17 +1,19 @@
 use crate::error::{AppError, AppResult};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, MapVirtualKeyW, VIRTUAL_KEY, VK_ADD,
-    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_F13,
-    VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F20, VK_F21, VK_F22, VK_F23, VK_F24,
-    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY,
-    VK_NEXT, VK_NUMLOCK, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RCONTROL,
-    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
-    VK_SUBTRACT, VK_TAB, VK_UP,
+    GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEINPUT, MapVirtualKeyW, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL,
+    VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+    VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18,
+    VK_F19, VK_F20, VK_F21, VK_F22, VK_F23, VK_F24, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0,
+    VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8,
+    VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB,
+    VK_UP, VkKeyScanExW, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -107,14 +109,14 @@ pub fn parse_single_vk(token: &str) -> AppResult<VIRTUAL_KEY> {
     let lower = t.to_ascii_lowercase();
     let vk = match lower.as_str() {
         "ctrl" | "control" => VK_CONTROL,
-        "lctrl" | "lcontrol" => VK_LCONTROL,
-        "rctrl" | "rcontrol" => VK_RCONTROL,
+        "lctrl" | "lcontrol" | "control_l" | "ctrl_l" => VK_LCONTROL,
+        "rctrl" | "rcontrol" | "control_r" | "ctrl_r" => VK_RCONTROL,
         "shift" => VK_SHIFT,
-        "lshift" => VK_LSHIFT,
-        "rshift" => VK_RSHIFT,
+        "lshift" | "shift_l" => VK_LSHIFT,
+        "rshift" | "shift_r" => VK_RSHIFT,
         "alt" | "menu" => VK_MENU,
-        "lalt" | "lmenu" => VK_LMENU,
-        "ralt" | "rmenu" => VK_RMENU,
+        "lalt" | "lmenu" | "alt_l" => VK_LMENU,
+        "ralt" | "rmenu" | "alt_r" => VK_RMENU,
         "win" | "lwin" | "super" | "meta" => VK_LWIN,
         "rwin" => VK_RWIN,
         "enter" | "return" => VK_RETURN,
@@ -172,11 +174,22 @@ pub fn parse_single_vk(token: &str) -> AppResult<VIRTUAL_KEY> {
         "\\" | "backslash" => VK_OEM_5,
         "]" | "rbracket" => VK_OEM_6,
         "'" | "quote" => VK_OEM_7,
-        "numadd" => VK_ADD,
-        "numsub" | "numsubtract" => VK_SUBTRACT,
-        "nummul" | "nummultiply" => VK_MULTIPLY,
-        "numdiv" | "numdivide" => VK_DIVIDE,
-        "numdec" | "numdecimal" => VK_DECIMAL,
+        "num0" | "numpad0" | "numpad_0" | "kp_0" => VK_NUMPAD0,
+        "num1" | "numpad1" | "numpad_1" | "kp_1" => VK_NUMPAD1,
+        "num2" | "numpad2" | "numpad_2" | "kp_2" => VK_NUMPAD2,
+        "num3" | "numpad3" | "numpad_3" | "kp_3" => VK_NUMPAD3,
+        "num4" | "numpad4" | "numpad_4" | "kp_4" => VK_NUMPAD4,
+        "num5" | "numpad5" | "numpad_5" | "kp_5" => VK_NUMPAD5,
+        "num6" | "numpad6" | "numpad_6" | "kp_6" => VK_NUMPAD6,
+        "num7" | "numpad7" | "numpad_7" | "kp_7" => VK_NUMPAD7,
+        "num8" | "numpad8" | "numpad_8" | "kp_8" => VK_NUMPAD8,
+        "num9" | "numpad9" | "numpad_9" | "kp_9" => VK_NUMPAD9,
+        "numenter" | "numpad_enter" | "kp_enter" => VK_RETURN,
+        "numadd" | "numpad_add" | "kp_add" => VK_ADD,
+        "numsub" | "numsubtract" | "numpad_subtract" | "kp_subtract" => VK_SUBTRACT,
+        "nummul" | "nummultiply" | "numpad_multiply" | "kp_multiply" => VK_MULTIPLY,
+        "numdiv" | "numdivide" | "numpad_divide" | "kp_divide" => VK_DIVIDE,
+        "numdec" | "numdecimal" | "numpad_decimal" | "kp_decimal" => VK_DECIMAL,
         _ => {
             if t.len() == 1 {
                 let ch = t.chars().next().unwrap();
@@ -380,6 +393,99 @@ pub(crate) fn make_unicode_input(code_unit: u16, up: bool) -> INPUT {
     }
 }
 
+/// Encoded Tier 3 `SendInput` representation for one typed character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TypedCharPlan {
+    /// Physical virtual-key + scancode press (optionally wrapped in `VK_SHIFT`).
+    /// Works reliably in custom-drawn / OpenGL / Vulkan / DirectX apps (e.g. Blender GHOST)
+    /// that ignore synthetic `KEYEVENTF_UNICODE` (`VK_PACKET`) events.
+    Vk { vk: VIRTUAL_KEY, shift: bool },
+    /// Fallback UTF-16 `KEYEVENTF_UNICODE` code units for non-ASCII or layout-unmapped chars.
+    Unicode(Vec<u16>),
+}
+
+/// Resolves the active keyboard layout (`HKL`) for a window thread (falling back to current thread).
+pub(crate) fn keyboard_layout_for_thread(tid: u32) -> HKL {
+    unsafe {
+        let hkl = GetKeyboardLayout(tid);
+        if hkl.is_invalid() {
+            GetKeyboardLayout(0)
+        } else {
+            hkl
+        }
+    }
+}
+
+/// Returns `true` when Windows Caps Lock toggle state is currently active.
+pub(crate) fn is_caps_lock_on() -> bool {
+    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+}
+
+/// Plans how to inject `ch` in Tier 3 foreground typing:
+/// - `\r`/`\n` -> `VK_RETURN`, `\t` -> `VK_TAB`
+/// - Printable ASCII (`0x20..=0x7E`) mapped via `VkKeyScanExW` with at most Shift modifier
+///   -> real `wVk + wScan` (compensating for CapsLock on ASCII letters)
+/// - Everything else (CJK, emoji, AltGr/Ctrl layout sequences) -> `KEYEVENTF_UNICODE`.
+pub(crate) fn plan_typed_char(ch: char, hkl: HKL, caps_lock_on: bool) -> TypedCharPlan {
+    match ch {
+        '\r' | '\n' => {
+            return TypedCharPlan::Vk {
+                vk: VK_RETURN,
+                shift: false,
+            };
+        }
+        '\t' => {
+            return TypedCharPlan::Vk {
+                vk: VK_TAB,
+                shift: false,
+            };
+        }
+        _ => {}
+    }
+
+    if ch.is_ascii() && (' '..='~').contains(&ch) {
+        let scan = unsafe {
+            if hkl.is_invalid() {
+                VkKeyScanW(ch as u16)
+            } else {
+                VkKeyScanExW(ch as u16, hkl)
+            }
+        };
+        if scan != -1 {
+            let vk_code = (scan & 0xFF) as u16;
+            let shift_state = ((scan >> 8) & 0xFF) as u8;
+            // Only use physical VK path when no Ctrl/Alt/AltGr chord is required.
+            if vk_code != 0 && (shift_state & 0x06) == 0 {
+                let mut need_shift = (shift_state & 0x01) != 0;
+                if ch.is_ascii_alphabetic() && caps_lock_on {
+                    need_shift = !need_shift;
+                }
+                return TypedCharPlan::Vk {
+                    vk: VIRTUAL_KEY(vk_code),
+                    shift: need_shift,
+                };
+            }
+        }
+    }
+
+    let mut units = [0u16; 2];
+    let slice = ch.encode_utf16(&mut units);
+    TypedCharPlan::Unicode(slice.to_vec())
+}
+
+/// Builds a full `TypedCharPlan` list for `text`, normalizing `\r\n` to a single `VK_RETURN`.
+pub(crate) fn plan_typed_text(text: &str, hkl: HKL, caps_lock_on: bool) -> Vec<TypedCharPlan> {
+    let mut plans = Vec::with_capacity(text.chars().count());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+        }
+        plans.push(plan_typed_char(ch, hkl, caps_lock_on));
+    }
+    plans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +528,81 @@ mod tests {
         );
         assert!(parse_modifier_keys("alt+x").is_err());
         assert!(parse_modifier_keys("ctrl+").is_err());
+    }
+
+    #[test]
+    fn numpad_and_x11_aliases_parse_cleanly() {
+        assert_eq!(parse_single_vk("num0").unwrap(), VK_NUMPAD0);
+        assert_eq!(parse_single_vk("numpad_7").unwrap(), VK_NUMPAD7);
+        assert_eq!(parse_single_vk("kp_3").unwrap(), VK_NUMPAD3);
+        assert_eq!(parse_single_vk("numenter").unwrap(), VK_RETURN);
+        assert_eq!(parse_single_vk("kp_decimal").unwrap(), VK_DECIMAL);
+
+        let chord = parse_key_chord("Shift_L+a").unwrap();
+        assert_eq!(chord.modifiers, vec![VK_LSHIFT]);
+        assert_eq!(chord.key, VIRTUAL_KEY(b'A' as u16));
+
+        let chord2 = parse_key_chord("Control_L+Shift_L+period").unwrap();
+        assert_eq!(chord2.modifiers, vec![VK_LCONTROL, VK_LSHIFT]);
+        assert_eq!(chord2.key, VK_OEM_PERIOD);
+    }
+
+    #[test]
+    fn plan_typed_text_uses_vk_for_ascii_respects_capslock_and_falls_back_to_unicode() {
+        let hkl = keyboard_layout_for_thread(0);
+        let plans = plan_typed_text("0.5\r\nAb\t中", hkl, false);
+        assert_eq!(plans.len(), 8); // 0, ., 5, \r\n (merged), A, b, \t, 中
+        assert!(matches!(plans[0], TypedCharPlan::Vk { shift: false, .. }));
+        assert!(matches!(plans[1], TypedCharPlan::Vk { .. }));
+        assert!(matches!(plans[2], TypedCharPlan::Vk { shift: false, .. }));
+        assert_eq!(
+            plans[3],
+            TypedCharPlan::Vk {
+                vk: VK_RETURN,
+                shift: false
+            }
+        );
+        assert_eq!(
+            plans[4],
+            TypedCharPlan::Vk {
+                vk: VIRTUAL_KEY(b'A' as u16),
+                shift: true
+            }
+        );
+        assert_eq!(
+            plans[5],
+            TypedCharPlan::Vk {
+                vk: VIRTUAL_KEY(b'B' as u16),
+                shift: false
+            }
+        );
+        assert_eq!(
+            plans[6],
+            TypedCharPlan::Vk {
+                vk: VK_TAB,
+                shift: false
+            }
+        );
+        assert!(matches!(plans[7], TypedCharPlan::Unicode(_)));
+
+        // CapsLock ON inverts Shift for ASCII letters but NOT for digits.
+        assert_eq!(
+            plan_typed_char('a', hkl, true),
+            TypedCharPlan::Vk {
+                vk: VIRTUAL_KEY(b'A' as u16),
+                shift: true
+            }
+        );
+        assert_eq!(
+            plan_typed_char('A', hkl, true),
+            TypedCharPlan::Vk {
+                vk: VIRTUAL_KEY(b'A' as u16),
+                shift: false
+            }
+        );
+        assert!(matches!(
+            plan_typed_char('5', hkl, true),
+            TypedCharPlan::Vk { shift: false, .. }
+        ));
     }
 }

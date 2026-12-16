@@ -2,6 +2,7 @@ use crate::error::{AppError, AppResult};
 use crate::sandbox::bridge::{SandboxCallArgs, SandboxValue};
 use crate::sandbox::registry::{DefaultValue, HostFnSpec, ParamSpec, ParamType};
 use crate::types::{Rect, parse_hwnd_str};
+use crate::vision::GridOption;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetHandle {
@@ -376,6 +377,15 @@ impl<'a> ArgExtractor<'a> {
         val.map(|v| extract_str_list(v, name).map_err(|e| self.with_sig(e)))
             .transpose()
     }
+
+    /// Extracts `grid` option: `False`/`None` -> `Off`, `True` -> `Auto`, or integer step `20..=2000`.
+    pub fn default_grid(&mut self, name: &str) -> AppResult<GridOption> {
+        let (val, _) = self.opt_non_none(name, ParamType::Grid)?;
+        match val {
+            None => Ok(GridOption::Off),
+            Some(v) => extract_grid_option(v, name).map_err(|e| self.with_sig(e)),
+        }
+    }
 }
 
 fn extract_str(obj: &SandboxValue, name: &str) -> AppResult<String> {
@@ -414,6 +424,24 @@ fn extract_bool(obj: &SandboxValue, name: &str) -> AppResult<bool> {
     obj.as_bool().ok_or_else(|| {
         AppError::invalid_arg(format!("'{name}' must be a bool, got {}", obj.type_name()))
     })
+}
+
+fn extract_grid_option(obj: &SandboxValue, name: &str) -> AppResult<GridOption> {
+    if let Some(b) = obj.as_bool() {
+        return Ok(if b { GridOption::Auto } else { GridOption::Off });
+    }
+    if let Some(n) = obj.as_int() {
+        if !(20..=2000).contains(&n) {
+            return Err(AppError::invalid_arg(format!(
+                "'{name}' spacing must be between 20 and 2000 pixels (or a bool), got {n}"
+            )));
+        }
+        return Ok(GridOption::Step(n as u32));
+    }
+    Err(AppError::invalid_arg(format!(
+        "'{name}' must be a bool or integer spacing (20..=2000), got {}",
+        obj.type_name()
+    )))
 }
 
 fn extract_img_id(obj: &SandboxValue, name: &str) -> AppResult<String> {

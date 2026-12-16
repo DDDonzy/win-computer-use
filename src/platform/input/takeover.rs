@@ -1,12 +1,13 @@
 use crate::config::{MAX_FOCUS_LEASE_IDLE_MS, MAX_MOUSE_HOLD_MS, TIER3_MUTEX_NAME};
 use crate::error::{AppError, AppResult};
-use crate::platform::input::keys::make_key_input;
+use crate::platform::input::keys::{InputMode, make_key_input};
 use crate::platform::input::release_guard::{HeldInputEntry, InputReleaseGuard};
 use crate::platform::window::{
     get_class_name_string, get_ime_open, hwnd_from_isize, set_ime_open, win_list_filtered,
     window_pid,
 };
 use crate::types::{CancelToken, format_hwnd};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
@@ -469,9 +470,169 @@ fn foreground_still_belongs_to(target: HWND, target_pid: u32) -> bool {
     target_pid != 0 && window_pid(curr.0 as isize) == target_pid
 }
 
+/// Classifies window classes whose native Win32 background messages (`PostMessageW`)
+/// are reliably ignored or require real foreground focus + `SendInput` (custom OpenGL/Vulkan/DirectX
+/// event loops such as Blender GHOST, Unreal, Unity, SDL, GLFW, Godot).
+pub fn window_class_prefers_foreground(class_name: &str) -> bool {
+    let lower = class_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ghost_windowclass" | "unrealwindow" | "unitywndclass" | "sdl_app" | "godot_engine"
+    ) || lower.starts_with("glfw")
+}
+
+/// Session-scoped per-HWND input routing and sticky foreground memory.
+///
+/// Tracks:
+/// - `foreground_hwnds`: windows remembered as needing Tier 3 foreground input when `mode="auto"`
+///   (either matched by `window_class_prefers_foreground` or learned dynamically after a
+///   `verify_region` Tier 2 -> Tier 3 auto-fallback succeeded).
+/// - `sticky_focus_hwnds`: windows that should keep foreground focus across consecutive
+///   `computer_exec` turns instead of restoring `prev_fg` on normal turn exit (preventing
+///   dropdown menus, active text boxes, and modal viewport tools from being closed between turns).
+///
+/// All entries store the window's PID alongside its HWND to guard against OS HWND reuse,
+/// and entries are cleared on `SandboxSession::reset()` or when `foreground_lost` fires.
+#[derive(Debug, Default, Clone)]
+pub struct SessionInputPrefs {
+    foreground_hwnds: HashMap<isize, u32>,
+    sticky_focus_hwnds: HashMap<isize, u32>,
+}
+
+impl SessionInputPrefs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.foreground_hwnds.clear();
+        self.sticky_focus_hwnds.clear();
+    }
+
+    /// Resolves `mode="auto"` for `hwnd` using cached session memory or known custom-UI class
+    /// heuristics. Returns `(effective_mode, adaptive_escalated)`.
+    /// Never escalates when `no_foreground` is active.
+    pub fn resolve_auto_mode(&mut self, hwnd: isize, no_foreground: bool) -> (InputMode, bool) {
+        if no_foreground || hwnd == 0 {
+            return (InputMode::Auto, false);
+        }
+        let pid = window_pid(hwnd);
+        if pid == 0 {
+            return (InputMode::Auto, false);
+        }
+        let class_name = get_class_name_string(hwnd_from_isize(hwnd));
+        self.resolve_auto_mode_with_meta(hwnd, pid, &class_name, no_foreground)
+    }
+
+    /// Pure/testable core of `resolve_auto_mode` taking explicit `(pid, class_name)`.
+    pub fn resolve_auto_mode_with_meta(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        class_name: &str,
+        no_foreground: bool,
+    ) -> (InputMode, bool) {
+        if no_foreground || hwnd == 0 || pid == 0 {
+            return (InputMode::Auto, false);
+        }
+        if let Some(&cached_pid) = self.foreground_hwnds.get(&hwnd) {
+            if cached_pid == pid {
+                self.sticky_focus_hwnds.insert(hwnd, pid);
+                return (InputMode::Foreground, true);
+            }
+            // HWND was recycled by a different process; drop stale entry.
+            self.foreground_hwnds.remove(&hwnd);
+            self.sticky_focus_hwnds.remove(&hwnd);
+        }
+        if window_class_prefers_foreground(class_name) {
+            self.foreground_hwnds.insert(hwnd, pid);
+            self.sticky_focus_hwnds.insert(hwnd, pid);
+            return (InputMode::Foreground, true);
+        }
+        (InputMode::Auto, false)
+    }
+
+    /// Records that Tier 2 background input failed `verify_region` and Tier 3 foreground succeeded
+    /// on `hwnd`, promoting it to adaptive foreground + sticky focus for subsequent turns.
+    pub fn record_foreground_fallback(&mut self, hwnd: isize) {
+        let pid = window_pid(hwnd);
+        if hwnd != 0 && pid != 0 {
+            self.record_foreground_fallback_with_pid(hwnd, pid);
+        }
+    }
+
+    pub fn record_foreground_fallback_with_pid(&mut self, hwnd: isize, pid: u32) {
+        if hwnd != 0 && pid != 0 {
+            self.foreground_hwnds.insert(hwnd, pid);
+            self.sticky_focus_hwnds.insert(hwnd, pid);
+        }
+    }
+
+    /// Records that the caller explicitly used `mode="foreground"` on `hwnd`, enabling sticky focus
+    /// so focus is not yanked back to the IDE/terminal between consecutive foreground turns.
+    pub fn record_explicit_foreground(&mut self, hwnd: isize) {
+        let pid = window_pid(hwnd);
+        if hwnd != 0 && pid != 0 {
+            self.sticky_focus_hwnds.insert(hwnd, pid);
+        }
+    }
+
+    /// Explicitly sets or clears sticky foreground focus for `hwnd`.
+    pub fn set_sticky_focus(&mut self, hwnd: isize, sticky: bool) {
+        let pid = window_pid(hwnd);
+        self.set_sticky_focus_with_pid(hwnd, pid, sticky);
+    }
+
+    pub fn set_sticky_focus_with_pid(&mut self, hwnd: isize, pid: u32, sticky: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        if sticky {
+            if pid != 0 {
+                self.sticky_focus_hwnds.insert(hwnd, pid);
+            }
+        } else {
+            self.sticky_focus_hwnds.remove(&hwnd);
+            if pid != 0 {
+                self.sticky_focus_hwnds.retain(|_, &mut p| p != pid);
+            }
+        }
+    }
+
+    /// Returns `true` if `hwnd` (or a sibling window of the same PID) currently has sticky focus.
+    pub fn should_keep_focus(&self, hwnd: isize) -> bool {
+        if hwnd == 0 || self.sticky_focus_hwnds.is_empty() {
+            return false;
+        }
+        let pid = window_pid(hwnd);
+        self.should_keep_focus_with_pid(hwnd, pid)
+    }
+
+    pub fn should_keep_focus_with_pid(&self, hwnd: isize, pid: u32) -> bool {
+        if hwnd == 0 || pid == 0 {
+            return false;
+        }
+        if self.sticky_focus_hwnds.get(&hwnd) == Some(&pid) {
+            return true;
+        }
+        self.sticky_focus_hwnds.values().any(|&p| p == pid)
+    }
+
+    /// Clears sticky focus when the user manually switches foreground away from the target app,
+    /// so subsequent turns never fight the user for focus.
+    pub fn on_foreground_lost(&mut self, hwnd: isize) {
+        let pid = window_pid(hwnd);
+        self.sticky_focus_hwnds.remove(&hwnd);
+        if pid != 0 {
+            self.sticky_focus_hwnds.retain(|_, &mut p| p != pid);
+        }
+    }
+}
+
 /// RAII guard for Tier 3 Fast Foreground Takeover: serializes via cross-process named mutex,
 /// brings `target` to foreground, optionally disables IME, and restores prior foreground window
-/// (only if the user has not switched away) & IME state via `finish()`.
+/// (unless `keep_focus_on_finish` is set for sticky foreground sessions or the user switched away)
+/// & IME state via `finish()`.
 pub(crate) struct TakeoverGuard {
     target: HWND,
     target_pid: u32,
@@ -479,6 +640,7 @@ pub(crate) struct TakeoverGuard {
     prev_ime: Option<bool>,
     ime_modified: bool,
     switched_to_takeover: bool,
+    keep_focus_on_finish: bool,
     started: Instant,
     finished: bool,
     _mutex: Option<Tier3ProcessMutex>,
@@ -537,10 +699,15 @@ impl TakeoverGuard {
             prev_ime,
             ime_modified,
             switched_to_takeover,
+            keep_focus_on_finish: false,
             started,
             finished: false,
             _mutex: Some(mutex),
         })
+    }
+
+    pub(crate) fn set_keep_focus(&mut self, keep: bool) {
+        self.keep_focus_on_finish = keep;
     }
 
     pub(crate) fn elapsed_ms(&self) -> u64 {
@@ -586,8 +753,10 @@ impl TakeoverGuard {
                 format_hwnd(self.target.0 as isize)
             ));
         }
-        // Only restore prior foreground if the user has NOT manually switched away to another app.
-        if !self.prev_fg.is_invalid()
+        // Only restore prior foreground if sticky focus is NOT active and the user has NOT
+        // manually switched away to another app.
+        if !self.keep_focus_on_finish
+            && !self.prev_fg.is_invalid()
             && self.prev_fg != self.target
             && still_ours(self.target, self.target_pid)
             && is_valid_win(self.prev_fg)
@@ -656,6 +825,7 @@ pub struct TurnInputLease {
     mouse_hold_started: Option<Instant>,
     mouse_hold_target_hwnd: Option<isize>,
     active_focus: Option<ActiveFocusLease>,
+    keep_focus_on_normal_exit: bool,
 }
 
 impl Default for TurnInputLease {
@@ -671,7 +841,22 @@ impl TurnInputLease {
             mouse_hold_started: None,
             mouse_hold_target_hwnd: None,
             active_focus: None,
+            keep_focus_on_normal_exit: false,
         }
+    }
+
+    /// Configures whether the turn's active foreground lease should keep focus on the target
+    /// window upon normal turn completion (instead of restoring `prev_fg`). Abnormal exits
+    /// (Esc emergency stop, timeout, cancellation) always release cleanly without sticky hold.
+    pub fn set_keep_focus(&mut self, keep: bool) {
+        self.keep_focus_on_normal_exit = keep;
+        if let Some(ref mut lease) = self.active_focus {
+            lease.guard.set_keep_focus(keep);
+        }
+    }
+
+    pub fn keep_focus(&self) -> bool {
+        self.keep_focus_on_normal_exit
     }
 
     pub fn held_inputs_mut(&mut self) -> &mut InputReleaseGuard {
@@ -778,6 +963,9 @@ impl TurnInputLease {
                 {
                     let _ = set_ime_open(target, false);
                 }
+                if self.keep_focus_on_normal_exit {
+                    lease.guard.set_keep_focus(true);
+                }
                 lease.last_used = Instant::now();
                 return Ok(false);
             }
@@ -787,7 +975,8 @@ impl TurnInputLease {
             cleanup_sink.extend(ended.guard.finish());
         }
 
-        let guard = TakeoverGuard::enter_with_context(target, force_ime_off, deadline, cancel)?;
+        let mut guard = TakeoverGuard::enter_with_context(target, force_ime_off, deadline, cancel)?;
+        guard.set_keep_focus(self.keep_focus_on_normal_exit);
         let switched = guard.switched_foreground();
         self.active_focus = Some(ActiveFocusLease {
             guard,
@@ -850,8 +1039,12 @@ impl TurnInputLease {
 
     /// Finalizes the turn: auto-releases any held mouse/modifier inputs (sending suppressed `Esc`
     /// first on abnormal abort) and releases any active foreground lease + cross-process mutex.
+    /// On abnormal exit, sticky focus is cleared so prior foreground is restored cleanly.
     pub fn finish_turn(&mut self, abnormal: bool) -> TurnCleanupReport {
         let mut report = self.release_held_inputs_with_cancel(abnormal);
+        if abnormal && let Some(ref mut lease) = self.active_focus {
+            lease.guard.set_keep_focus(false);
+        }
         self.release_focus_lease(&mut report.cleanup_errors);
         report
     }
@@ -994,6 +1187,7 @@ mod tests {
             prev_ime: Some(false),
             ime_modified: false,
             switched_to_takeover: false,
+            keep_focus_on_finish: false,
             started: Instant::now(),
             finished: true, // prevent Drop from running Win32 restore on dummy HWNDs
             _mutex: None,
@@ -1046,6 +1240,85 @@ mod tests {
         );
         assert!(!focus_called, "Must not steal user's newly focused window");
         assert!(errs3.is_empty());
+
+        // Case 4: Sticky focus active (keep_focus_on_finish == true) -> focus MUST NOT be restored
+        // to prev_fg, while IME restore still runs if modified.
+        let mut sticky_focus_called = false;
+        let mut sticky_ime_called = false;
+        guard1.keep_focus_on_finish = true;
+        guard1.ime_modified = true;
+        guard1.prev_ime = Some(true);
+        let errs4 = guard1.restore_with(
+            |_, _| {
+                sticky_ime_called = true;
+                true
+            },
+            |_| true,
+            |_, _| true,
+            |_| {
+                sticky_focus_called = true;
+                Ok(())
+            },
+        );
+        assert!(
+            !sticky_focus_called,
+            "Sticky focus must keep target window focused on normal turn exit"
+        );
+        assert!(sticky_ime_called, "Modified IME must still be restored");
+        assert!(errs4.is_empty());
+    }
+
+    #[test]
+    fn adaptive_foreground_classifier_and_session_prefs_lifecycle() {
+        assert!(window_class_prefers_foreground("GHOST_WindowClass"));
+        assert!(window_class_prefers_foreground("UnrealWindow"));
+        assert!(window_class_prefers_foreground("UnityWndClass"));
+        assert!(window_class_prefers_foreground("SDL_app"));
+        assert!(window_class_prefers_foreground("GLFW30"));
+        assert!(window_class_prefers_foreground("Godot_Engine"));
+        assert!(!window_class_prefers_foreground("Notepad"));
+        assert!(!window_class_prefers_foreground("Chrome_WidgetWin_1"));
+        assert!(!window_class_prefers_foreground("Qt5QWindowIcon"));
+
+        let mut prefs = SessionInputPrefs::new();
+        // Standard window stays Auto.
+        assert_eq!(
+            prefs.resolve_auto_mode_with_meta(0x100, 10, "Notepad", false),
+            (InputMode::Auto, false)
+        );
+        assert!(!prefs.should_keep_focus_with_pid(0x100, 10));
+
+        // Known GPU/custom-drawn window auto-escalates to Foreground + sticky focus...
+        assert_eq!(
+            prefs.resolve_auto_mode_with_meta(0x200, 20, "GHOST_WindowClass", false),
+            (InputMode::Foreground, true)
+        );
+        assert!(prefs.should_keep_focus_with_pid(0x200, 20));
+        // ...and sibling dialogs of the same PID inherit sticky focus.
+        assert!(prefs.should_keep_focus_with_pid(0x201, 20));
+
+        // --no-foreground suppresses auto-escalation completely.
+        assert_eq!(
+            prefs.resolve_auto_mode_with_meta(0x200, 20, "GHOST_WindowClass", true),
+            (InputMode::Auto, false)
+        );
+
+        // Dynamic verify_region fallback teaches arbitrary window classes.
+        prefs.record_foreground_fallback_with_pid(0x300, 30);
+        assert_eq!(
+            prefs.resolve_auto_mode_with_meta(0x300, 30, "CustomViewportClass", false),
+            (InputMode::Foreground, true)
+        );
+        // Recycled HWND with a new PID invalidates stale cache entry.
+        assert_eq!(
+            prefs.resolve_auto_mode_with_meta(0x300, 99, "Notepad", false),
+            (InputMode::Auto, false)
+        );
+        assert!(!prefs.should_keep_focus_with_pid(0x300, 99));
+
+        // Explicit release via sticky=false clears sticky focus for that PID.
+        prefs.set_sticky_focus_with_pid(0x200, 20, false);
+        assert!(!prefs.should_keep_focus_with_pid(0x200, 20));
     }
 
     #[test]
