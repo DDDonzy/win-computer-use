@@ -79,6 +79,8 @@ pub struct PreviewView {
     pub src_h: u32,
     pub out_w: u32,
     pub out_h: u32,
+    pub ruler_right: u32,
+    pub ruler_bottom: u32,
     pub path: String,
     pub summary: String,
 }

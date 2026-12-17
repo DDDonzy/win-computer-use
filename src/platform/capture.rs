@@ -600,35 +600,54 @@ pub fn capture_window_params(
         let win_hwnd = HWND(hwnd as *mut c_void);
         match method_owned.as_str() {
             "auto" => {
-                let pw = capture_print_window(win_hwnd, win_w, win_h);
-                match pw {
-                    Ok((pw_buf, true)) if !is_bgra_blank(&pw_buf) => Ok(RawCaptureOutput {
-                        used_method: "print_window".to_string(),
+                let color_info = wgc::query_window_color_info(win_hwnd);
+                if color_info.hdr_enabled
+                    && let Ok(wgc_buf) =
+                        wgc::capture_wgc_window_with_color(win_hwnd, win_w, win_h, color_info)
+                    && !is_bgra_blank(&wgc_buf)
+                {
+                    Ok(RawCaptureOutput {
+                        used_method: "wgc".to_string(),
                         trusted_for_background: true,
-                        bgra: pw_buf,
-                    }),
-                    _ => {
-                        if let Ok(wgc_buf) = wgc::capture_wgc_window(win_hwnd, win_w, win_h)
-                            && !is_bgra_blank(&wgc_buf)
-                        {
-                            Ok(RawCaptureOutput {
-                                used_method: "wgc".to_string(),
-                                trusted_for_background: true,
-                                bgra: wgc_buf,
-                            })
-                        } else if let Ok(win_blt) = capture_window_bitblt(win_hwnd, win_w, win_h) {
-                            Ok(RawCaptureOutput {
-                                used_method: "window_bitblt".to_string(),
-                                trusted_for_background: true,
-                                bgra: win_blt,
-                            })
-                        } else {
-                            let scr_blt = capture_screen_bitblt(win_hwnd, allow_screen_fallback)?;
-                            Ok(RawCaptureOutput {
-                                used_method: "screen_bitblt".to_string(),
-                                trusted_for_background: false,
-                                bgra: scr_blt,
-                            })
+                        bgra: wgc_buf,
+                    })
+                } else {
+                    let pw = capture_print_window(win_hwnd, win_w, win_h);
+                    match pw {
+                        Ok((pw_buf, true)) if !is_bgra_blank(&pw_buf) => Ok(RawCaptureOutput {
+                            used_method: "print_window".to_string(),
+                            trusted_for_background: true,
+                            bgra: pw_buf,
+                        }),
+                        _ => {
+                            if !color_info.hdr_enabled
+                                && let Ok(wgc_buf) = wgc::capture_wgc_window_with_color(
+                                    win_hwnd, win_w, win_h, color_info,
+                                )
+                                && !is_bgra_blank(&wgc_buf)
+                            {
+                                Ok(RawCaptureOutput {
+                                    used_method: "wgc".to_string(),
+                                    trusted_for_background: true,
+                                    bgra: wgc_buf,
+                                })
+                            } else if let Ok(win_blt) =
+                                capture_window_bitblt(win_hwnd, win_w, win_h)
+                            {
+                                Ok(RawCaptureOutput {
+                                    used_method: "window_bitblt".to_string(),
+                                    trusted_for_background: true,
+                                    bgra: win_blt,
+                                })
+                            } else {
+                                let scr_blt =
+                                    capture_screen_bitblt(win_hwnd, allow_screen_fallback)?;
+                                Ok(RawCaptureOutput {
+                                    used_method: "screen_bitblt".to_string(),
+                                    trusted_for_background: false,
+                                    bgra: scr_blt,
+                                })
+                            }
                         }
                     }
                 }

@@ -474,11 +474,17 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
             opt(
                 "grid",
                 ParamType::Grid,
-                DefaultValue::Bool(false),
-                "Overlay coordinate ruler & subtle grid in preview pixel coords (True=auto 50/100/200px spacing, or int step 20..=2000; does not alter stored 1:1 image).",
+                DefaultValue::Bool(true),
+                "Overlay subtle dashed coordinate grid lines inside the preview (True=auto 50/100/200px, False=hide interior lines, or int step 20..=2000; does not alter stored 1:1 image).",
+            ),
+            opt(
+                "ruler",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Attach outer bottom+right coordinate ruler strips outside the window content (True=on by default, False=off; exported width/height include ruler pixels and view=p maps back 1:1).",
             ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
     },
     HostFnSpec {
         func: HostFunction::WinCapture,
@@ -590,11 +596,17 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
             opt(
                 "grid",
                 ParamType::Grid,
-                DefaultValue::Bool(false),
-                "Overlay coordinate ruler & subtle grid in preview pixel coords (True=auto 50/100/200px spacing, or int step 20..=2000; does not alter stored 1:1 image).",
+                DefaultValue::Bool(true),
+                "Overlay subtle dashed coordinate grid lines inside the preview (True=auto 50/100/200px, False=hide interior lines, or int step 20..=2000; does not alter stored 1:1 image).",
+            ),
+            opt(
+                "ruler",
+                ParamType::Bool,
+                DefaultValue::Bool(true),
+                "Attach outer bottom+right coordinate ruler strips outside the window content (True=on by default, False=off; exported width/height include ruler pixels and view=p maps back 1:1).",
             ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
     },
     // Pure-Rust Vision & OCR
     HostFnSpec {

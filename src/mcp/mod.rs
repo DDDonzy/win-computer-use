@@ -670,6 +670,8 @@ mod tests {
                     trusted_for_background: true,
                     popups: Vec::new(),
                     grid_step: None,
+                    ruler_step: None,
+                    ruler_margin: None,
                 },
                 PreviewInfo {
                     view_id: "view_2".into(),
@@ -690,6 +692,8 @@ mod tests {
                     trusted_for_background: false,
                     popups: Vec::new(),
                     grid_step: None,
+                    ruler_step: None,
+                    ruler_margin: None,
                 },
             ],
             telemetry: Telemetry {

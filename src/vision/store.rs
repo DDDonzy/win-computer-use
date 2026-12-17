@@ -3,7 +3,7 @@ pub use crate::config::{
 };
 use crate::error::{AppError, AppResult};
 use crate::types::{PopupInfo, PreviewInfo, Rect, StoredImageSummary, format_hwnd};
-use crate::vision::grid::{GridOption, draw_coordinate_grid, resolve_grid_step};
+use crate::vision::grid::{GridOption, compose_grid_and_ruler, compute_preview_layout};
 pub use crate::vision::image::{CaptureSource, NewImageParams, PreviewView, StoredImage};
 use crate::vision::ops::{bilinear_resize_rgba, crop_rgba_slice, resolve_region};
 use base64::Engine as _;
@@ -545,9 +545,16 @@ impl ViewRegistry {
         }
     }
 
-    pub fn attach_last_pending_grid_step(&mut self, grid_step: Option<u32>) {
+    pub fn attach_last_pending_overlay(
+        &mut self,
+        grid_step: Option<u32>,
+        ruler_step: Option<u32>,
+        ruler_margin: Option<[u32; 2]>,
+    ) {
         if let Some((info, _)) = self.pending_previews.last_mut() {
             info.grid_step = grid_step;
+            info.ruler_step = ruler_step;
+            info.ruler_margin = ruler_margin;
         }
     }
 
@@ -566,7 +573,8 @@ impl ViewRegistry {
         base64_png: Option<String>,
     ) -> AppResult<PreviewInfo> {
         self.register_preview_internal(
-            img, roi_x, roi_y, src_w, src_h, out_w, out_h, path, summary, base64_png, None, None,
+            img, roi_x, roi_y, src_w, src_h, out_w, out_h, 0, 0, path, summary, base64_png, None,
+            None,
         )
     }
 
@@ -614,6 +622,40 @@ impl ViewRegistry {
         mime_type: String,
         image_bytes: Vec<u8>,
     ) -> AppResult<PreviewInfo> {
+        self.register_preview_with_image_bytes_and_ruler(
+            img,
+            roi_x,
+            roi_y,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            0,
+            0,
+            path,
+            summary,
+            mime_type,
+            image_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_preview_with_image_bytes_and_ruler(
+        &mut self,
+        img: &StoredImage,
+        roi_x: u32,
+        roi_y: u32,
+        src_w: u32,
+        src_h: u32,
+        content_w: u32,
+        content_h: u32,
+        ruler_right: u32,
+        ruler_bottom: u32,
+        path: String,
+        summary: String,
+        mime_type: String,
+        image_bytes: Vec<u8>,
+    ) -> AppResult<PreviewInfo> {
         let cached = if self.pending_previews.len() < MAX_INLINE_IMAGES {
             Some(image_bytes)
         } else {
@@ -625,8 +667,10 @@ impl ViewRegistry {
             roi_y,
             src_w,
             src_h,
-            out_w,
-            out_h,
+            content_w,
+            content_h,
+            ruler_right,
+            ruler_bottom,
             path,
             summary,
             None,
@@ -645,6 +689,8 @@ impl ViewRegistry {
         src_h: u32,
         out_w: u32,
         out_h: u32,
+        ruler_right: u32,
+        ruler_bottom: u32,
         path: String,
         summary: String,
         base64_png: Option<String>,
@@ -687,6 +733,8 @@ impl ViewRegistry {
             src_h,
             out_w,
             out_h,
+            ruler_right,
+            ruler_bottom,
             path: path.clone(),
             summary: summary.clone(),
         };
@@ -694,12 +742,19 @@ impl ViewRegistry {
         self.views.insert(view_id.clone(), view);
 
         let inlined = base64_png.is_some();
+        let total_w = out_w.saturating_add(ruler_right);
+        let total_h = out_h.saturating_add(ruler_bottom);
+        let ruler_margin = if ruler_right > 0 || ruler_bottom > 0 {
+            Some([ruler_right, ruler_bottom])
+        } else {
+            None
+        };
         let info = PreviewInfo {
             view_id,
             img_id: img.id.clone(),
             path,
-            width: out_w,
-            height: out_h,
+            width: total_w,
+            height: total_h,
             hwnd: format_hwnd(img.hwnd),
             src_rect: [src_win_x, src_win_y, src_w as i32, src_h as i32],
             scale_x: out_w as f64 / src_w as f64,
@@ -713,6 +768,8 @@ impl ViewRegistry {
             trusted_for_background: img.source.trusted_for_background,
             popups: Vec::new(),
             grid_step: None,
+            ruler_step: None,
+            ruler_margin,
         };
         self.pending_previews.push((info.clone(), png_bytes));
         Ok(info)
@@ -1213,6 +1270,37 @@ pub fn img_for_ai_with_grid(
     allowed_roots: Option<&[PathBuf]>,
     grid: GridOption,
 ) -> AppResult<PreviewInfo> {
+    img_for_ai_with_overlay(
+        store,
+        views,
+        img_id,
+        region,
+        max_dim,
+        path,
+        summary,
+        overwrite,
+        default_dir,
+        allowed_roots,
+        grid,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn img_for_ai_with_overlay(
+    store: &ImageRegistry,
+    views: &mut ViewRegistry,
+    img_id: &str,
+    region: Option<Rect>,
+    max_dim: u32,
+    path: Option<&str>,
+    summary: Option<&str>,
+    overwrite: bool,
+    default_dir: Option<&Path>,
+    allowed_roots: Option<&[PathBuf]>,
+    grid: GridOption,
+    ruler: bool,
+) -> AppResult<PreviewInfo> {
     if max_dim == 0 {
         return Err(AppError::invalid_arg("max_dim must be greater than 0"));
     }
@@ -1228,32 +1316,28 @@ pub fn img_for_ai_with_grid(
             )?)
         };
 
-    let (out_w, out_h, mut out_rgba): (u32, u32, std::borrow::Cow<'_, [u8]>) =
-        if rw.max(rh) > max_dim {
-            let (dw, dh) = if rw >= rh {
-                let scaled_h = ((rh as f64) * (max_dim as f64) / (rw as f64))
-                    .round()
-                    .max(1.0) as u32;
-                (max_dim, scaled_h)
-            } else {
-                let scaled_w = ((rw as f64) * (max_dim as f64) / (rh as f64))
-                    .round()
-                    .max(1.0) as u32;
-                (scaled_w, max_dim)
-            };
-            (
-                dw,
-                dh,
-                std::borrow::Cow::Owned(bilinear_resize_rgba(&roi_rgba, rw, rh, dw, dh)),
-            )
+    let layout = compute_preview_layout(rw, rh, max_dim, grid, ruler);
+    let content_rgba: std::borrow::Cow<'_, [u8]> =
+        if layout.content_w != rw || layout.content_h != rh {
+            std::borrow::Cow::Owned(bilinear_resize_rgba(
+                &roi_rgba,
+                rw,
+                rh,
+                layout.content_w,
+                layout.content_h,
+            ))
         } else {
-            (rw, rh, roi_rgba)
+            roi_rgba
         };
 
-    let applied_grid_step = resolve_grid_step(out_w, out_h, grid);
-    if let Some(step) = applied_grid_step {
-        draw_coordinate_grid(out_rgba.to_mut(), out_w, out_h, step);
-    }
+    let out_rgba: std::borrow::Cow<'_, [u8]> =
+        if layout.grid_step.is_some() || layout.ruler_step.is_some() {
+            std::borrow::Cow::Owned(compose_grid_and_ruler(&content_rgba, layout))
+        } else {
+            content_rgba
+        };
+    let out_w = layout.total_w;
+    let out_h = layout.total_h;
 
     let want_png = path
         .map(str::trim)
@@ -1302,22 +1386,29 @@ pub fn img_for_ai_with_grid(
 
     let summary_text = summary.map(str::to_owned).unwrap_or_default();
 
-    let mut preview = views.register_preview_with_image_bytes(
+    let mut preview = views.register_preview_with_image_bytes_and_ruler(
         img,
         rx,
         ry,
         rw,
         rh,
-        out_w,
-        out_h,
+        layout.content_w,
+        layout.content_h,
+        layout.ruler_right,
+        layout.ruler_bottom,
         out_path.to_string_lossy().into_owned(),
         summary_text,
         mime_type,
         encoded_bytes,
     )?;
-    if applied_grid_step.is_some() {
-        preview.grid_step = applied_grid_step;
-        views.attach_last_pending_grid_step(applied_grid_step);
+    if layout.grid_step.is_some() || layout.ruler_step.is_some() {
+        preview.grid_step = layout.grid_step;
+        preview.ruler_step = layout.ruler_step;
+        views.attach_last_pending_overlay(
+            layout.grid_step,
+            layout.ruler_step,
+            preview.ruler_margin,
+        );
     }
     Ok(preview)
 }

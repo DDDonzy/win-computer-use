@@ -381,6 +381,10 @@ pub struct PreviewInfo {
     pub popups: Vec<PopupInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruler_step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruler_margin: Option<[u32; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -642,6 +646,8 @@ mod tests {
             trusted_for_background: true,
             popups: Vec::new(),
             grid_step: None,
+            ruler_step: None,
+            ruler_margin: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("base64_png").is_none());

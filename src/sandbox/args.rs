@@ -378,11 +378,19 @@ impl<'a> ArgExtractor<'a> {
             .transpose()
     }
 
-    /// Extracts `grid` option: `False`/`None` -> `Off`, `True` -> `Auto`, or integer step `20..=2000`.
+    /// Extracts `grid` option: `False` -> `Off`, `True` -> `Auto`, or integer step `20..=2000`.
+    /// When omitted (`None`), honors the `ParamSpec` boolean default.
     pub fn default_grid(&mut self, name: &str) -> AppResult<GridOption> {
-        let (val, _) = self.opt_non_none(name, ParamType::Grid)?;
+        let (val, param) = self.opt_non_none(name, ParamType::Grid)?;
         match val {
-            None => Ok(GridOption::Off),
+            None => match param.default {
+                DefaultValue::Bool(true) => Ok(GridOption::Auto),
+                DefaultValue::Bool(false) | DefaultValue::None => Ok(GridOption::Off),
+                _ => Err(AppError::internal(format!(
+                    "Spec '{}.{}' missing Bool default for Grid",
+                    self.spec.name, name
+                ))),
+            },
             Some(v) => extract_grid_option(v, name).map_err(|e| self.with_sig(e)),
         }
     }

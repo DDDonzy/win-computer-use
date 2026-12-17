@@ -1,6 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::platform::window::{get_extended_frame_bounds, rect_from_win32};
 use crate::types::Rect;
+use std::mem::size_of;
 use std::sync::mpsc;
 use std::time::Duration;
 use windows::Foundation::TypedEventHandler;
@@ -9,7 +10,15 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
 };
@@ -19,6 +28,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    DISPLAYCONFIG_COLOR_ENCODING, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromWindow,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -28,6 +41,326 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::Interface;
 
 const WGC_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG: i32 = 1;
+const DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR: i32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: DISPLAYCONFIG_COLOR_ENCODING,
+    bits_per_color_channel: u32,
+    active_color_mode: i32,
+}
+
+impl Default for DisplayConfigGetAdvancedColorInfo2 {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// Active Windows Advanced Color / HDR state for the monitor hosting a window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorColorInfo {
+    /// True when Windows HDR (`DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR`) is actively driving the monitor.
+    pub hdr_enabled: bool,
+    /// True when Windows WCG / ACM (`DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG`) is active without HDR.
+    pub wcg_enabled: bool,
+    /// Raw Windows `DISPLAYCONFIG_SDR_WHITE_LEVEL` (in thousandths of 80 nits; 1000 = 80 nits, 6000 = 480 nits).
+    pub sdr_white_level: u32,
+    /// Linear luminance multiplier applied by DWM to SDR content (`sdr_white_level / 1000.0`).
+    pub sdr_scale: f32,
+}
+
+impl Default for MonitorColorInfo {
+    fn default() -> Self {
+        Self {
+            hdr_enabled: false,
+            wcg_enabled: false,
+            sdr_white_level: 1000,
+            sdr_scale: 1.0,
+        }
+    }
+}
+
+/// Merges multiple CCD paths sharing the same GDI source name (e.g., Windows Clone/Duplicate mode
+/// where an HDR monitor and an SDR monitor mirror the same `\\.\DISPLAYx`). Prefers HDR if any
+/// cloned target is HDR-active, then WCG, so a cloned SDR monitor never masks HDR restoration.
+pub(crate) fn merge_clone_color_info(
+    current: Option<MonitorColorInfo>,
+    candidate: MonitorColorInfo,
+) -> MonitorColorInfo {
+    match current {
+        None => candidate,
+        Some(prev) => {
+            if candidate.hdr_enabled && !prev.hdr_enabled {
+                candidate
+            } else if candidate.hdr_enabled && prev.hdr_enabled {
+                if candidate.sdr_white_level > prev.sdr_white_level {
+                    candidate
+                } else {
+                    prev
+                }
+            } else if !prev.hdr_enabled && candidate.wcg_enabled && !prev.wcg_enabled {
+                candidate
+            } else {
+                prev
+            }
+        }
+    }
+}
+
+/// Queries active HDR/WCG state and SDR white level for the monitor containing `hwnd`.
+/// Falls back cleanly to standard SDR (`sdr_scale = 1.0`) if CCD APIs are unavailable.
+pub fn query_window_color_info(hwnd: HWND) -> MonitorColorInfo {
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return MonitorColorInfo::default();
+    }
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let got_mi = unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO) };
+    if !got_mi.as_bool() {
+        return MonitorColorInfo::default();
+    }
+    let mon_name_len = mi
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(mi.szDevice.len());
+    let mon_name = &mi.szDevice[..mon_name_len];
+    if mon_name.is_empty() {
+        return MonitorColorInfo::default();
+    }
+
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    let err = unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    };
+    if err != ERROR_SUCCESS || path_count == 0 {
+        return MonitorColorInfo::default();
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    let err = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return MonitorColorInfo::default();
+    }
+    paths.truncate(path_count as usize);
+
+    let mut matched_color: Option<MonitorColorInfo> = None;
+
+    for path in &paths {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        src_name.header.adapterId = path.sourceInfo.adapterId;
+        src_name.header.id = path.sourceInfo.id;
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != 0 {
+            continue;
+        }
+        let src_len = src_name
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(src_name.viewGdiDeviceName.len());
+        if &src_name.viewGdiDeviceName[..src_len] != mon_name {
+            continue;
+        }
+
+        let mut hdr_enabled = false;
+        let mut wcg_enabled = false;
+
+        // Prefer Windows 11 24H2+ GET_ADVANCED_COLOR_INFO_2 (type 15) to distinguish HDR vs WCG/ACM.
+        let mut color2 = DisplayConfigGetAdvancedColorInfo2::default();
+        color2.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2;
+        color2.header.size = size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32;
+        color2.header.adapterId = path.targetInfo.adapterId;
+        color2.header.id = path.targetInfo.id;
+        if unsafe { DisplayConfigGetDeviceInfo(&mut color2.header) } == 0 {
+            hdr_enabled = color2.active_color_mode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR;
+            wcg_enabled = color2.active_color_mode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG;
+        } else {
+            // Fallback for Windows 10 / Windows 11 < 24H2.
+            let mut color1 = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+            color1.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            color1.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+            color1.header.adapterId = path.targetInfo.adapterId;
+            color1.header.id = path.targetInfo.id;
+            if unsafe { DisplayConfigGetDeviceInfo(&mut color1.header) } == 0 {
+                let flags = unsafe { color1.Anonymous.value };
+                hdr_enabled = (flags & 0x2) != 0;
+            }
+        }
+
+        let mut sdr_white_level = 1000u32;
+        if hdr_enabled {
+            let mut sdr_info = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            sdr_info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            sdr_info.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            sdr_info.header.adapterId = path.targetInfo.adapterId;
+            sdr_info.header.id = path.targetInfo.id;
+            if unsafe { DisplayConfigGetDeviceInfo(&mut sdr_info.header) } == 0
+                && sdr_info.SDRWhiteLevel >= 1000
+            {
+                sdr_white_level = sdr_info.SDRWhiteLevel;
+            }
+        }
+
+        let sdr_scale = if hdr_enabled {
+            (sdr_white_level as f32 / 1000.0).max(1.0)
+        } else {
+            1.0
+        };
+        let candidate = MonitorColorInfo {
+            hdr_enabled,
+            wcg_enabled,
+            sdr_white_level,
+            sdr_scale,
+        };
+        matched_color = Some(merge_clone_color_info(matched_color, candidate));
+    }
+
+    matched_color.unwrap_or_default()
+}
+
+/// Converts an IEEE 754 binary16 (half-precision float) bit pattern to `f32`.
+#[inline]
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
+
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal binary16: (-1)^sign * 2^-14 * (frac / 2^10) = frac * 2^-24
+        let val = (frac as f32) * (1.0 / 16_777_216.0);
+        return if sign != 0 { -val } else { val };
+    }
+    if exp == 31 {
+        // Inf or NaN
+        return f32::from_bits(sign | 0x7F80_0000 | (frac << 13));
+    }
+    let f32_exp = (exp + (127 - 15)) << 23;
+    let f32_frac = frac << 13;
+    f32::from_bits(sign | f32_exp | f32_frac)
+}
+
+/// Standard sRGB OETF (linear `[0.0, 1.0]` -> 8-bit sRGB `[0, 255]`), accelerated via a
+/// 4096-entry lookup table for fast FP16 frame conversion.
+#[inline]
+pub(crate) fn linear_to_srgb_u8(linear: f32) -> u8 {
+    static SRGB_LUT: std::sync::OnceLock<[u8; 4096]> = std::sync::OnceLock::new();
+    if !linear.is_finite() || linear <= 0.0 {
+        return 0;
+    }
+    if linear >= 1.0 {
+        return 255;
+    }
+    if linear <= 0.003_130_8 {
+        return (linear * 12.92 * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    let lut = SRGB_LUT.get_or_init(|| {
+        let mut table = [0u8; 4096];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let x = (i as f32) / 4095.0;
+            let srgb = if x <= 0.003_130_8 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        table
+    });
+    let idx = (linear * 4095.0 + 0.5) as usize;
+    lut[idx.min(4095)]
+}
+
+/// Converts a single scRGB linear pixel `(r, g, b)` (where SDR paper white is `sdr_scale`)
+/// into SDR sRGB `[B, G, R, 255]`.
+///
+/// - Pixels within SDR `[0.0, 1.0]` after dividing by `sdr_scale` map with 1:1 exact sRGB accuracy.
+/// - True HDR highlights above `1.0` preserve hue via max-channel ratio normalization instead of
+///   per-channel hard clipping (which shifts orange/red toward yellow/white).
+#[inline]
+pub(crate) fn scrgb_pixel_to_bgra8(r: f32, g: f32, b: f32, sdr_scale: f32) -> [u8; 4] {
+    let inv = 1.0 / sdr_scale.max(1.0);
+    let mut lr = if r.is_finite() {
+        (r * inv).max(0.0)
+    } else {
+        0.0
+    };
+    let mut lg = if g.is_finite() {
+        (g * inv).max(0.0)
+    } else {
+        0.0
+    };
+    let mut lb = if b.is_finite() {
+        (b * inv).max(0.0)
+    } else {
+        0.0
+    };
+
+    let max_c = lr.max(lg).max(lb);
+    if max_c > 1.0 {
+        // Hue-preserving highlight compression above SDR paper white (1.0):
+        // smoothly maps highlights without distorting SDR [0..1] white/colors.
+        let scale = 1.0 / max_c;
+        lr *= scale;
+        lg *= scale;
+        lb *= scale;
+    }
+
+    [
+        linear_to_srgb_u8(lb),
+        linear_to_srgb_u8(lg),
+        linear_to_srgb_u8(lr),
+        255,
+    ]
+}
+
+/// Converts a D3D11 `DXGI_FORMAT_R16G16B16A16_FLOAT` staging map into tightly packed BGRA8.
+pub(crate) fn convert_fp16_rows_to_bgra8(
+    src_base: *const u8,
+    tex_w: usize,
+    tex_h: usize,
+    row_pitch: usize,
+    sdr_scale: f32,
+) -> Vec<u8> {
+    let mut bgra = vec![0u8; tex_w * tex_h * 4];
+    for row in 0..tex_h {
+        let src_row =
+            unsafe { std::slice::from_raw_parts(src_base.add(row * row_pitch), tex_w * 8) };
+        let dst_row = &mut bgra[row * tex_w * 4..(row + 1) * tex_w * 4];
+        for col in 0..tex_w {
+            let off = col * 8;
+            let r = f16_to_f32(u16::from_le_bytes([src_row[off], src_row[off + 1]]));
+            let g = f16_to_f32(u16::from_le_bytes([src_row[off + 2], src_row[off + 3]]));
+            let b = f16_to_f32(u16::from_le_bytes([src_row[off + 4], src_row[off + 5]]));
+            let px = scrgb_pixel_to_bgra8(r, g, b, sdr_scale);
+            let doff = col * 4;
+            dst_row[doff..doff + 4].copy_from_slice(&px);
+        }
+    }
+    bgra
+}
 
 fn create_d3d11_device() -> AppResult<(ID3D11Device, ID3D11DeviceContext)> {
     let try_driver =
@@ -73,8 +406,15 @@ pub(crate) fn align_wgc_bgra_to_window_rect(
     let dst_w = target_w as usize;
     let dst_h = target_h as usize;
     let mut dst = vec![0u8; dst_w * dst_h * 4];
-    let offset_x = ext_rect.x - win_rect.x;
-    let offset_y = ext_rect.y - win_rect.y;
+    let ext_matches_src = ext_rect.w.abs_diff(src_w) <= 32 && ext_rect.h.abs_diff(src_h) <= 32;
+    let raw_off_x = ext_rect.x - win_rect.x;
+    let raw_off_y = ext_rect.y - win_rect.y;
+    let (offset_x, offset_y) = if ext_matches_src && raw_off_x.abs() <= 64 && raw_off_y.abs() <= 64
+    {
+        (raw_off_x, raw_off_y)
+    } else {
+        (0, 0)
+    };
 
     for sy in 0..(src_h as i32) {
         let dy = sy + offset_y;
@@ -115,7 +455,20 @@ impl Drop for WgcCleanupGuard {
 
 /// Captures a single background-safe frame of `hwnd` using `Windows.Graphics.Capture` (WGC),
 /// aligned to `GetWindowRect` dimensions `(win_w, win_h)` as tightly packed BGRA8 bytes.
+///
+/// Automatically detects HDR displays and captures in `R16G16B16A16Float` scRGB with
+/// `SDRWhiteLevel` normalization + sRGB OETF to prevent HDR white clipping and color distortion.
 pub fn capture_wgc_window(hwnd: HWND, win_w: i32, win_h: i32) -> AppResult<Vec<u8>> {
+    let color_info = query_window_color_info(hwnd);
+    capture_wgc_window_with_color(hwnd, win_w, win_h, color_info)
+}
+
+pub(crate) fn capture_wgc_window_with_color(
+    hwnd: HWND,
+    win_w: i32,
+    win_h: i32,
+    color_info: MonitorColorInfo,
+) -> AppResult<Vec<u8>> {
     if win_w <= 0 || win_h <= 0 {
         return Err(AppError::invalid_arg(
             "WGC capture requires positive window dimensions",
@@ -157,13 +510,16 @@ pub fn capture_wgc_window(hwnd: HWND, win_w: i32, win_h: i32) -> AppResult<Vec<u
         .cast()
         .map_err(|e| AppError::win32(format!("WGC cast IDirect3DDevice failed: {e}")))?;
 
-    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &winrt_device,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        1,
-        item_size,
-    )
-    .map_err(|e| AppError::win32(format!("WGC CreateFreeThreaded failed: {e}")))?;
+    let use_fp16 = color_info.hdr_enabled;
+    let pixel_format = if use_fp16 {
+        DirectXPixelFormat::R16G16B16A16Float
+    } else {
+        DirectXPixelFormat::B8G8R8A8UIntNormalized
+    };
+
+    let frame_pool =
+        Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, pixel_format, 1, item_size)
+            .map_err(|e| AppError::win32(format!("WGC CreateFreeThreaded failed: {e}")))?;
 
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     let handler = TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(
@@ -247,18 +603,30 @@ pub fn capture_wgc_window(hwnd: HWND, win_w: i32, win_h: i32) -> AppResult<Vec<u
             .map_err(|e| AppError::win32(format!("WGC staging Map failed: {e}")))?;
     }
 
-    let row_bytes = (tex_w as usize) * 4;
     let pitch = mapped.RowPitch as usize;
-    let mut bgra = vec![0u8; row_bytes * (tex_h as usize)];
-    unsafe {
+    let bgra = unsafe {
         let src_base = mapped.pData as *const u8;
-        for row in 0..(tex_h as usize) {
-            let src_ptr = src_base.add(row * pitch);
-            let dst_slice = &mut bgra[row * row_bytes..(row + 1) * row_bytes];
-            std::ptr::copy_nonoverlapping(src_ptr, dst_slice.as_mut_ptr(), row_bytes);
-        }
+        let out = if use_fp16 {
+            convert_fp16_rows_to_bgra8(
+                src_base,
+                tex_w as usize,
+                tex_h as usize,
+                pitch,
+                color_info.sdr_scale,
+            )
+        } else {
+            let row_bytes = (tex_w as usize) * 4;
+            let mut buf = vec![0u8; row_bytes * (tex_h as usize)];
+            for row in 0..(tex_h as usize) {
+                let src_ptr = src_base.add(row * pitch);
+                let dst_slice = &mut buf[row * row_bytes..(row + 1) * row_bytes];
+                std::ptr::copy_nonoverlapping(src_ptr, dst_slice.as_mut_ptr(), row_bytes);
+            }
+            buf
+        };
         d3d_context.Unmap(&staging, 0);
-    }
+        out
+    };
 
     let _ = frame.Close();
     drop(cleanup);
@@ -310,5 +678,86 @@ mod tests {
         // Pixel (2, 2) in window rect maps to WGC pixel (1, 1) = [4, 40, 80, 255].
         let idx_2_2 = (2 * 4 + 2) * 4;
         assert_eq!(&aligned[idx_2_2..idx_2_2 + 4], &[4, 40, 80, 255]);
+    }
+
+    #[test]
+    fn f16_to_f32_decodes_normals_subnormals_zero_and_specials() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xBC00), -1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0x4600), 6.0);
+        assert!((f16_to_f32(0x0001) - (1.0 / 16_777_216.0)).abs() < 1e-10);
+        assert!(f16_to_f32(0x7C00).is_infinite());
+        assert!(f16_to_f32(0x7E00).is_nan());
+    }
+
+    #[test]
+    fn scrgb_to_bgra8_restores_sdr_under_hdr_white_level_and_preserves_highlight_hue() {
+        // Pure black stays black, SDR white (6.0 at 480 nits) maps exactly to 255.
+        assert_eq!(scrgb_pixel_to_bgra8(0.0, 0.0, 0.0, 6.0), [0, 0, 0, 255]);
+        assert_eq!(
+            scrgb_pixel_to_bgra8(6.0, 6.0, 6.0, 6.0),
+            [255, 255, 255, 255]
+        );
+
+        // Blender dark viewport #3F3F3F (63/255 ≈ 0.247 -> linear ≈ 0.0497; * 6.0 ≈ 0.2983).
+        let dark = scrgb_pixel_to_bgra8(0.2983, 0.2983, 0.2983, 6.0);
+        assert!((dark[0] as i32 - 63).abs() <= 1, "got {dark:?}");
+        assert_eq!(dark[0], dark[1]);
+        assert_eq!(dark[1], dark[2]);
+
+        // True HDR highlight above SDR white (orange R=12.0, G=3.84, B=0.0 at 6.0 scale -> 2.0, 0.64, 0.0)
+        // preserves orange hue (R=255, G < 200, B=0) instead of hard-clipping toward yellow.
+        let orange = scrgb_pixel_to_bgra8(12.0, 3.84, 0.0, 6.0);
+        assert_eq!(orange[2], 255); // R
+        assert!(orange[1] > 120 && orange[1] < 180, "G={}", orange[1]);
+        assert_eq!(orange[0], 0); // B
+    }
+
+    #[test]
+    fn convert_fp16_rows_handles_stride_padding() {
+        // 2x1 FP16 image with row pitch 24 bytes (16 bytes pixels + 8 bytes padding):
+        // pixel 0 = (6.0, 0.0, 0.0, 1.0) -> red at sdr_scale=6.0 -> BGRA [0, 0, 255, 255]
+        // pixel 1 = (0.0, 6.0, 0.0, 1.0) -> green at sdr_scale=6.0 -> BGRA [0, 255, 0, 255]
+        let mut raw = [0u8; 24];
+        let six = 0x4600u16.to_le_bytes();
+        let one = 0x3C00u16.to_le_bytes();
+        raw[0..2].copy_from_slice(&six);
+        raw[6..8].copy_from_slice(&one);
+        raw[10..12].copy_from_slice(&six);
+        raw[14..16].copy_from_slice(&one);
+
+        let bgra = convert_fp16_rows_to_bgra8(raw.as_ptr(), 2, 1, 24, 6.0);
+        assert_eq!(bgra, vec![0, 0, 255, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn merge_clone_color_info_prefers_hdr_over_sdr_and_wcg() {
+        let sdr = MonitorColorInfo::default();
+        let wcg = MonitorColorInfo {
+            hdr_enabled: false,
+            wcg_enabled: true,
+            sdr_white_level: 1000,
+            sdr_scale: 1.0,
+        };
+        let hdr_low = MonitorColorInfo {
+            hdr_enabled: true,
+            wcg_enabled: false,
+            sdr_white_level: 3000,
+            sdr_scale: 3.0,
+        };
+        let hdr_high = MonitorColorInfo {
+            hdr_enabled: true,
+            wcg_enabled: false,
+            sdr_white_level: 6000,
+            sdr_scale: 6.0,
+        };
+
+        assert_eq!(merge_clone_color_info(Some(sdr), wcg), wcg);
+        assert_eq!(merge_clone_color_info(Some(sdr), hdr_high), hdr_high);
+        assert_eq!(merge_clone_color_info(Some(hdr_high), sdr), hdr_high);
+        assert_eq!(merge_clone_color_info(Some(hdr_low), hdr_high), hdr_high);
+        assert_eq!(merge_clone_color_info(Some(hdr_high), hdr_low), hdr_high);
     }
 }
