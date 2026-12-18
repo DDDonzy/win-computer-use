@@ -19,26 +19,30 @@ use windows::Win32::System::Com::{
     CoUninitialize, SAFEARRAY,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2,
+    CUIAutomation, ExpandCollapseState, ExpandCollapseState_Collapsed,
+    ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
+    ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomation2,
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
-    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HeaderControlTypeId,
-    UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, ToggleState, ToggleState_Indeterminate,
+    ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
     UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
     UIA_RuntimeIdPropertyId, UIA_ScrollBarControlTypeId, UIA_ScrollPatternId,
-    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
-    UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
-    UIA_WindowControlTypeId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+    UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
+    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
 };
 use windows::core::{BSTR, HRESULT, Interface};
 
@@ -986,7 +990,14 @@ fn build_cache_request(
             let _ = req.AddProperty(prop);
         }
         if include_patterns {
-            let _ = req.AddProperty(UIA_ValueValuePropertyId);
+            for prop in [
+                UIA_ValueValuePropertyId,
+                UIA_ToggleToggleStatePropertyId,
+                UIA_SelectionItemIsSelectedPropertyId,
+                UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            ] {
+                let _ = req.AddProperty(prop);
+            }
             for pat in [
                 UIA_InvokePatternId,
                 UIA_ValuePatternId,
@@ -1070,12 +1081,47 @@ fn read_element_meta_cached(
     }
 }
 
-fn probe_cached_patterns_and_value(
+struct CachedElementState {
+    patterns: Vec<String>,
+    value: Option<String>,
+    toggle_state: Option<String>,
+    selected: Option<bool>,
+    expanded: Option<bool>,
+}
+
+fn map_toggle_state(state: ToggleState) -> Option<&'static str> {
+    if state == ToggleState_On {
+        Some("on")
+    } else if state == ToggleState_Off {
+        Some("off")
+    } else if state == ToggleState_Indeterminate {
+        Some("indeterminate")
+    } else {
+        None
+    }
+}
+
+fn map_expand_collapse_state(state: ExpandCollapseState) -> Option<bool> {
+    if state == ExpandCollapseState_Expanded || state == ExpandCollapseState_PartiallyExpanded {
+        Some(true)
+    } else if state == ExpandCollapseState_Collapsed {
+        Some(false)
+    } else {
+        // LeafNode or unknown states are omitted.
+        let _ = ExpandCollapseState_LeafNode;
+        None
+    }
+}
+
+fn probe_cached_patterns_and_state(
     el: &IUIAutomationElement,
     control_type: &str,
-) -> (Vec<String>, Option<String>) {
+) -> CachedElementState {
     let mut patterns = Vec::new();
     let mut value = None;
+    let mut toggle_state = None;
+    let mut selected = None;
+    let mut expanded = None;
     unsafe {
         if el.GetCachedPattern(UIA_InvokePatternId).is_ok() {
             patterns.push("Invoke".to_string());
@@ -1095,20 +1141,43 @@ fn probe_cached_patterns_and_value(
                 }
             }
         }
-        if el.GetCachedPattern(UIA_SelectionItemPatternId).is_ok() {
+        if let Ok(unk) = el.GetCachedPattern(UIA_SelectionItemPatternId) {
             patterns.push("SelectionItem".to_string());
+            if let Ok(sp) = unk.cast::<IUIAutomationSelectionItemPattern>()
+                && let Ok(is_sel) = sp.CachedIsSelected().or_else(|_| sp.CurrentIsSelected())
+            {
+                selected = Some(is_sel.as_bool());
+            }
         }
-        if el.GetCachedPattern(UIA_TogglePatternId).is_ok() {
+        if let Ok(unk) = el.GetCachedPattern(UIA_TogglePatternId) {
             patterns.push("Toggle".to_string());
+            if let Ok(tp) = unk.cast::<IUIAutomationTogglePattern>()
+                && let Ok(st) = tp.CachedToggleState().or_else(|_| tp.CurrentToggleState())
+            {
+                toggle_state = map_toggle_state(st).map(str::to_owned);
+            }
         }
-        if el.GetCachedPattern(UIA_ExpandCollapsePatternId).is_ok() {
+        if let Ok(unk) = el.GetCachedPattern(UIA_ExpandCollapsePatternId) {
             patterns.push("ExpandCollapse".to_string());
+            if let Ok(ep) = unk.cast::<IUIAutomationExpandCollapsePattern>()
+                && let Ok(st) = ep
+                    .CachedExpandCollapseState()
+                    .or_else(|_| ep.CurrentExpandCollapseState())
+            {
+                expanded = map_expand_collapse_state(st);
+            }
         }
         if el.GetCachedPattern(UIA_ScrollPatternId).is_ok() {
             patterns.push("Scroll".to_string());
         }
     }
-    (patterns, value)
+    CachedElementState {
+        patterns,
+        value,
+        toggle_state,
+        selected,
+        expanded,
+    }
 }
 
 fn element_matches_filter(meta: &ElementMeta, filter: Option<&str>) -> bool {
@@ -1300,9 +1369,13 @@ fn handle_ui_tree_streaming(
                 || is_interactive_control_type(&meta.control_type)
                 || !is_non_interactive_control_type(&meta.control_type);
             if should_probe {
-                let (patterns, value) = probe_cached_patterns_and_value(&el, &meta.control_type);
+                let state = probe_cached_patterns_and_state(&el, &meta.control_type);
                 let keep = !interactive_only
-                    || should_keep_interactive_node(&meta.control_type, &patterns, &meta.name);
+                    || should_keep_interactive_node(
+                        &meta.control_type,
+                        &state.patterns,
+                        &meta.name,
+                    );
                 if keep {
                     let ref_id = read_runtime_id(&el).unwrap_or(meta.ref_id);
                     batch.push(UiaElement {
@@ -1315,8 +1388,11 @@ fn handle_ui_tree_streaming(
                         enabled: meta.enabled,
                         native_hwnd: meta.native_hwnd,
                         native_hwnd_hex: format_hwnd(meta.native_hwnd),
-                        patterns,
-                        value,
+                        patterns: state.patterns,
+                        value: state.value,
+                        toggle_state: state.toggle_state,
+                        selected: state.selected,
+                        expanded: state.expanded,
                         depth,
                     });
                     emitted += 1;
@@ -2038,6 +2114,9 @@ mod tests {
             native_hwnd_hex: "0x0".into(),
             patterns: vec!["Invoke".into()],
             value: None,
+            toggle_state: None,
+            selected: None,
+            expanded: None,
             depth: 1,
         };
         // Worker sends 1 batch then hangs (never sends Done).
@@ -2055,5 +2134,34 @@ mod tests {
         assert_eq!(outcome.elements[0].name, "Create");
         assert!(outcome.truncated);
         assert!(outcome.timed_out);
+    }
+
+    #[test]
+    fn uia_pattern_state_mappers_cover_toggle_and_expand_collapse_variants() {
+        assert_eq!(map_toggle_state(ToggleState_On), Some("on"));
+        assert_eq!(map_toggle_state(ToggleState_Off), Some("off"));
+        assert_eq!(
+            map_toggle_state(ToggleState_Indeterminate),
+            Some("indeterminate")
+        );
+        assert_eq!(map_toggle_state(ToggleState(99)), None);
+
+        assert_eq!(
+            map_expand_collapse_state(ExpandCollapseState_Expanded),
+            Some(true)
+        );
+        assert_eq!(
+            map_expand_collapse_state(ExpandCollapseState_PartiallyExpanded),
+            Some(true)
+        );
+        assert_eq!(
+            map_expand_collapse_state(ExpandCollapseState_Collapsed),
+            Some(false)
+        );
+        assert_eq!(
+            map_expand_collapse_state(ExpandCollapseState_LeafNode),
+            None
+        );
+        assert_eq!(map_expand_collapse_state(ExpandCollapseState(99)), None);
     }
 }

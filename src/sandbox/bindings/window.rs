@@ -83,18 +83,37 @@ pub(crate) fn dispatch(
             let hwnd = ext.req_hwnd("hwnd")?;
             let sticky = ext.default_bool("sticky")?;
             ext.finish()?;
+            esc_guard.check_not_aborted()?;
+            turn_lease.set_keep_focus(false);
+            turn_lease.release_focus_lease(&mut exec_state.cleanup_errors);
+            if !sticky {
+                // Always clear sticky state first; if the window already closed, release is idempotent.
+                input_prefs.set_sticky_focus(hwnd, false);
+                if !win32_window::is_valid_window(hwnd) {
+                    return Ok(Value::Bool(false));
+                }
+            }
             if no_foreground {
                 return Err(AppError::guardrail(
                     "foreground_disabled",
                     "win_focus() is disabled because --no-foreground is active",
                 ));
             }
-            esc_guard.check_not_aborted()?;
-            turn_lease.set_keep_focus(false);
-            turn_lease.release_focus_lease(&mut exec_state.cleanup_errors);
             exec_state.effects = "possible".to_string();
             exec_state.retry = "inspect_first".to_string();
-            let ok = win32_window::win_focus(hwnd)?;
+            let ok = match win32_window::win_focus(hwnd) {
+                Ok(focused) => focused,
+                Err(err) if !sticky && err.code == "window_closed" => {
+                    input_prefs.set_sticky_focus(hwnd, false);
+                    return Ok(Value::Bool(false));
+                }
+                Err(err) => {
+                    if err.code == "window_closed" {
+                        input_prefs.set_sticky_focus(hwnd, false);
+                    }
+                    return Err(err);
+                }
+            };
             telemetry.actions_count += 1;
             if ok {
                 input_prefs.set_sticky_focus(hwnd, sticky);

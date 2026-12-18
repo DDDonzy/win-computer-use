@@ -484,6 +484,12 @@ pub struct UiaElement {
     pub patterns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
     pub depth: u32,
 }
 
@@ -668,6 +674,9 @@ mod tests {
             native_hwnd_hex: "0x0".into(),
             patterns: Vec::new(),
             value: None,
+            toggle_state: None,
+            selected: None,
+            expanded: None,
             depth: 2,
         };
         let v = serde_json::to_value(&el).unwrap();
@@ -676,10 +685,58 @@ mod tests {
         assert!(v.get("patterns").is_none());
         assert!(v.get("native_hwnd").is_none());
         assert!(v.get("value").is_none());
+        assert!(v.get("toggle_state").is_none());
+        assert!(v.get("selected").is_none());
+        assert!(v.get("expanded").is_none());
         let roundtrip: UiaElement = serde_json::from_value(v).unwrap();
         assert_eq!(roundtrip.name, "Save");
         assert!(roundtrip.automation_id.is_empty());
         assert!(roundtrip.patterns.is_empty());
+
+        // Stateful CheckBox / TabItem / TreeItem emit only populated state fields.
+        let checkbox = UiaElement {
+            ref_id: "42.2".into(),
+            name: "Auto start".into(),
+            control_type: "CheckBox".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            rect: Rect::new(10, 50, 120, 20),
+            enabled: true,
+            native_hwnd: 0,
+            native_hwnd_hex: "0x0".into(),
+            patterns: vec!["Toggle".into()],
+            value: None,
+            toggle_state: Some("on".into()),
+            selected: None,
+            expanded: None,
+            depth: 3,
+        };
+        let cv = serde_json::to_value(&checkbox).unwrap();
+        assert_eq!(cv["toggle_state"], serde_json::json!("on"));
+        assert!(cv.get("selected").is_none());
+        assert!(cv.get("expanded").is_none());
+
+        let tab_or_tree = UiaElement {
+            ref_id: "42.3".into(),
+            name: "General".into(),
+            control_type: "TabItem".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            rect: Rect::new(10, 10, 80, 24),
+            enabled: true,
+            native_hwnd: 0,
+            native_hwnd_hex: "0x0".into(),
+            patterns: vec!["SelectionItem".into(), "ExpandCollapse".into()],
+            value: None,
+            toggle_state: None,
+            selected: Some(true),
+            expanded: Some(false),
+            depth: 2,
+        };
+        let tv = serde_json::to_value(&tab_or_tree).unwrap();
+        assert!(tv.get("toggle_state").is_none());
+        assert_eq!(tv["selected"], serde_json::json!(true));
+        assert_eq!(tv["expanded"], serde_json::json!(false));
 
         let act = ActionResult {
             ok: true,

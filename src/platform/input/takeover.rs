@@ -509,6 +509,29 @@ impl SessionInputPrefs {
         self.sticky_focus_hwnds.clear();
     }
 
+    /// Evicts any cached foreground/sticky records whose HWND is no longer valid or was recycled
+    /// by a different process.
+    pub fn prune_closed_windows(&mut self) {
+        if self.foreground_hwnds.is_empty() && self.sticky_focus_hwnds.is_empty() {
+            return;
+        }
+        self.prune_closed_windows_with(window_pid);
+    }
+
+    pub fn prune_closed_windows_with<F>(&mut self, pid_of: F)
+    where
+        F: Fn(isize) -> u32,
+    {
+        self.foreground_hwnds.retain(|&h, &mut cached_pid| {
+            let live = pid_of(h);
+            live != 0 && live == cached_pid
+        });
+        self.sticky_focus_hwnds.retain(|&h, &mut cached_pid| {
+            let live = pid_of(h);
+            live != 0 && live == cached_pid
+        });
+    }
+
     /// Resolves `mode="auto"` for `hwnd` using cached session memory or known custom-UI class
     /// heuristics. Returns `(effective_mode, adaptive_escalated)`.
     /// Never escalates when `no_foreground` is active.
@@ -518,6 +541,8 @@ impl SessionInputPrefs {
         }
         let pid = window_pid(hwnd);
         if pid == 0 {
+            self.foreground_hwnds.remove(&hwnd);
+            self.sticky_focus_hwnds.remove(&hwnd);
             return (InputMode::Auto, false);
         }
         let class_name = get_class_name_string(hwnd_from_isize(hwnd));
@@ -578,9 +603,15 @@ impl SessionInputPrefs {
     }
 
     /// Explicitly sets or clears sticky foreground focus for `hwnd`.
+    /// When `sticky == false` and `hwnd` is already closed, silently cleans up stale entries
+    /// (including sibling sticky entries of the previously recorded PID) and prunes dead windows.
     pub fn set_sticky_focus(&mut self, hwnd: isize, sticky: bool) {
         let pid = window_pid(hwnd);
         self.set_sticky_focus_with_pid(hwnd, pid, sticky);
+        if !sticky && pid == 0 {
+            self.foreground_hwnds.remove(&hwnd);
+            self.prune_closed_windows();
+        }
     }
 
     pub fn set_sticky_focus_with_pid(&mut self, hwnd: isize, pid: u32, sticky: bool) {
@@ -592,18 +623,21 @@ impl SessionInputPrefs {
                 self.sticky_focus_hwnds.insert(hwnd, pid);
             }
         } else {
-            self.sticky_focus_hwnds.remove(&hwnd);
-            if pid != 0 {
-                self.sticky_focus_hwnds.retain(|_, &mut p| p != pid);
+            let prev_pid = self.sticky_focus_hwnds.remove(&hwnd);
+            let target_pid = if pid != 0 { pid } else { prev_pid.unwrap_or(0) };
+            if target_pid != 0 {
+                self.sticky_focus_hwnds.retain(|_, &mut p| p != target_pid);
             }
         }
     }
 
     /// Returns `true` if `hwnd` (or a sibling window of the same PID) currently has sticky focus.
-    pub fn should_keep_focus(&self, hwnd: isize) -> bool {
+    /// Automatically prunes closed sticky targets before checking.
+    pub fn should_keep_focus(&mut self, hwnd: isize) -> bool {
         if hwnd == 0 || self.sticky_focus_hwnds.is_empty() {
             return false;
         }
+        self.prune_closed_windows();
         let pid = window_pid(hwnd);
         self.should_keep_focus_with_pid(hwnd, pid)
     }
@@ -618,13 +652,18 @@ impl SessionInputPrefs {
         self.sticky_focus_hwnds.values().any(|&p| p == pid)
     }
 
-    /// Clears sticky focus when the user manually switches foreground away from the target app,
-    /// so subsequent turns never fight the user for focus.
+    /// Clears sticky focus when the user manually switches foreground away from the target app
+    /// or when the target window closes, so subsequent turns never fight the user for focus.
     pub fn on_foreground_lost(&mut self, hwnd: isize) {
         let pid = window_pid(hwnd);
-        self.sticky_focus_hwnds.remove(&hwnd);
-        if pid != 0 {
-            self.sticky_focus_hwnds.retain(|_, &mut p| p != pid);
+        let prev_pid = self.sticky_focus_hwnds.remove(&hwnd);
+        let target_pid = if pid != 0 { pid } else { prev_pid.unwrap_or(0) };
+        if target_pid != 0 {
+            self.sticky_focus_hwnds.retain(|_, &mut p| p != target_pid);
+        }
+        if pid == 0 {
+            self.foreground_hwnds.remove(&hwnd);
+            self.prune_closed_windows();
         }
     }
 }
@@ -1319,6 +1358,29 @@ mod tests {
         // Explicit release via sticky=false clears sticky focus for that PID.
         prefs.set_sticky_focus_with_pid(0x200, 20, false);
         assert!(!prefs.should_keep_focus_with_pid(0x200, 20));
+        assert!(!prefs.should_keep_focus_with_pid(0x201, 20));
+
+        // Releasing sticky focus on an already-closed window (live pid=0) still clears
+        // its recorded entry AND sibling sticky entries of its previously stored PID.
+        prefs.set_sticky_focus_with_pid(0x300, 30, true);
+        prefs.set_sticky_focus_with_pid(0x301, 30, true);
+        prefs.set_sticky_focus_with_pid(0x300, 0, false);
+        assert!(!prefs.should_keep_focus_with_pid(0x300, 30));
+        assert!(!prefs.should_keep_focus_with_pid(0x301, 30));
+
+        // Automatic pruning drops closed (pid=0) and PID-recycled HWNDs while keeping live ones.
+        prefs.record_foreground_fallback_with_pid(0x400, 40); // live
+        prefs.record_foreground_fallback_with_pid(0x401, 41); // closed -> pid 0
+        prefs.record_foreground_fallback_with_pid(0x402, 42); // recycled -> pid 99
+        prefs.prune_closed_windows_with(|h| match h {
+            0x400 => 40,
+            0x402 => 99,
+            _ => 0,
+        });
+        assert!(prefs.should_keep_focus_with_pid(0x400, 40));
+        assert!(!prefs.should_keep_focus_with_pid(0x401, 41));
+        assert!(!prefs.should_keep_focus_with_pid(0x402, 42));
+        assert!(!prefs.should_keep_focus_with_pid(0x402, 99));
     }
 
     #[test]

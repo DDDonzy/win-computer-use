@@ -315,14 +315,14 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::WinFocus,
         name: "win_focus",
         group: "window",
-        summary: "Restore if minimized and bring target window to foreground focus; keeps sticky foreground across turns when sticky=True.",
+        summary: "Restore if minimized and bring target window to foreground focus; keeps sticky foreground across turns when sticky=True. With sticky=False, releases sticky focus idempotently (returns False without error if the window is already closed).",
         params: &[
             req("hwnd", ParamType::Hwnd, "Target window HWND."),
             opt(
                 "sticky",
                 ParamType::Bool,
                 DefaultValue::Bool(true),
-                "Keep foreground focus on this window across turns instead of restoring prior foreground on turn exit.",
+                "Keep foreground focus across turns when True; pass False to release sticky focus (idempotent on closed windows, returning False).",
             ),
         ],
         returns: "bool",
@@ -484,7 +484,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "Attach outer bottom+right coordinate ruler strips outside the window content (True=on by default, False=off; exported width/height include ruler pixels and view=p maps back 1:1).",
             ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, popups?, summary?, method?, trusted_for_background?}",
     },
     HostFnSpec {
         func: HostFunction::WinCapture,
@@ -606,7 +606,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "Attach outer bottom+right coordinate ruler strips outside the window content (True=on by default, False=off; exported width/height include ruler pixels and view=p maps back 1:1).",
             ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, summary?, inlined?, inline_omitted_reason?, method?, trusted_for_background?}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, popups?, summary?, method?, trusted_for_background?}",
     },
     // Pure-Rust Vision & OCR
     HostFnSpec {
@@ -839,7 +839,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::UiTree,
         name: "ui_tree",
         group: "uia",
-        summary: "Inspect the COM UI Automation control tree for a window.",
+        summary: "Inspect the COM UI Automation control tree for a window, including cached pattern states (toggle_state for TogglePattern, selected for SelectionItemPattern, expanded for ExpandCollapsePattern).",
         params: &[
             req("hwnd", ParamType::Hwnd, "Target window HWND."),
             opt(
@@ -879,7 +879,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "Soft BFS traversal budget in ms; returns partial collected nodes with diagnostic notice on timeout.",
             ),
         ],
-        returns: "list[{ref_id, name, control_type, rect:{x,y,w,h}, enabled, depth, automation_id?, class_name?, patterns?, value?}]",
+        returns: "list[{ref_id, name, control_type, rect:{x,y,w,h}, enabled, depth, automation_id?, class_name?, patterns?, value?, toggle_state?:'on'|'off'|'indeterminate', selected?:bool, expanded?:bool}]",
     },
     HostFnSpec {
         func: HostFunction::UiInvoke,

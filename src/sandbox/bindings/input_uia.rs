@@ -221,7 +221,7 @@ fn clear_sticky_if_foreground_lost<T>(
     input_prefs: &mut SessionInputPrefs,
 ) -> AppResult<T> {
     if let Err(ref err) = res
-        && err.code == "foreground_lost"
+        && matches!(err.code, "foreground_lost" | "window_closed")
     {
         input_prefs.on_foreground_lost(hwnd);
     }

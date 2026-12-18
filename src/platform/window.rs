@@ -1012,6 +1012,10 @@ pub fn win_guard(
     }
 }
 
+pub fn is_valid_window(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { IsWindow(Some(hwnd_from_isize(hwnd))).as_bool() }
+}
+
 pub fn win_focus(hwnd: isize) -> AppResult<bool> {
     if hwnd == 0 {
         return Err(AppError::new("window_closed", "HWND is null (0x0)"));

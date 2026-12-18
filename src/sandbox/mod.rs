@@ -937,6 +937,7 @@ impl SandboxSession {
             abort_kind == AbortKind::EmergencyStop || esc_guard.esc_fired_this_exec();
 
         let pending = self.views.take_pending_previews_with_bytes();
+        self.input_prefs.prune_closed_windows();
         let mut previews = Vec::with_capacity(pending.len());
         let mut inlined_count = 0usize;
         let mut seen_hashes: HashSet<(u64, usize)> = HashSet::new();

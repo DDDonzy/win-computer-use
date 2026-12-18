@@ -4,7 +4,7 @@ use crate::sandbox::args::{ArgExtractor, TargetHandle};
 use crate::sandbox::bindings::{EscGuard, StorageHostContext, system::sleep_bounded_checking_esc};
 use crate::sandbox::bridge::serialize_to_json;
 use crate::sandbox::registry::HostFunction;
-use crate::types::{CancelToken, DiffResult, ExecutionState, FindTextResult, Rect};
+use crate::types::{CancelToken, DiffResult, ExecutionState, FindTextResult, PreviewInfo, Rect};
 use crate::vision::{
     self, ocr,
     ops::resolve_region,
@@ -12,6 +12,21 @@ use crate::vision::{
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+
+/// Serializes a `PreviewInfo` for the Python return value of `snap()` / `img_for_ai()`.
+///
+/// Turn-end MCP attachment fields (`inlined`, `inline_omitted_reason`, `base64_png`) are only
+/// decided after the script completes (based on `return_image`, `MAX_INLINE_IMAGES`, and
+/// same-turn deduplication) and are reported on `ExecOutput.images` instead of mid-script dicts.
+fn serialize_preview_for_python(preview: &PreviewInfo) -> AppResult<Value> {
+    let mut val = serialize_to_json(preview)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("inlined");
+        obj.remove("inline_omitted_reason");
+        obj.remove("base64_png");
+    }
+    Ok(val)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_text_on_target(
@@ -230,7 +245,7 @@ pub(crate) fn dispatch(
                 preview.popups = popups.clone();
                 views.attach_last_pending_popups(popups);
             }
-            serialize_to_json(&preview)
+            serialize_preview_for_python(&preview)
         }
         HostFunction::WinCapture => {
             let hwnd = ext.req_hwnd("hwnd")?;
@@ -316,7 +331,7 @@ pub(crate) fn dispatch(
                 grid,
                 ruler,
             )?;
-            serialize_to_json(&preview)
+            serialize_preview_for_python(&preview)
         }
         HostFunction::ImgPixel => {
             let img_id = ext.req_img_id("img_id")?;

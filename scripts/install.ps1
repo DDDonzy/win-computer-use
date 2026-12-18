@@ -71,7 +71,8 @@ function Copy-BinarySafely {
             Copy-Item -Path $SourceExe -Destination $TargetExe -Force -ErrorAction Stop
         } catch {
             # Running executable is locked on Windows; rename it aside so the new binary lands cleanly.
-            Move-Item -Path $TargetExe -Destination $oldExe -Force
+            $backupExe = if (Test-Path $oldExe) { "$TargetExe.old.$(Get-Date -Format 'yyyyMMddHHmmss')" } else { $oldExe }
+            Move-Item -Path $TargetExe -Destination $backupExe -Force
             Copy-Item -Path $SourceExe -Destination $TargetExe -Force
         }
     } else {
