@@ -62,9 +62,10 @@ try {
     Write-Host "Candidate plugin assembled at: $CandidateDir"
     Write-Host "Candidate binary SHA256: $CandidateHash"
 
+    $ExpectedVersion = (Get-Content -Path (Join-Path $RepoRoot "plugin\plugin.json") -Raw | ConvertFrom-Json).version
     Write-Host "==> Clean-env E1 MCP handshake via cmd.exe /d /c (PATH=C:\Windows\System32)"
     $HandshakeInput = @(
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e1-install-check","version":"0.9.4"}}}'
+        "{`"jsonrpc`":`"2.0`",`"id`":1,`"method`":`"initialize`",`"params`":{`"protocolVersion`":`"2025-11-25`",`"capabilities`":{},`"clientInfo`":{`"name`":`"e1-install-check`",`"version`":`"$ExpectedVersion`"}}}"
         '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'
         '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
         '{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}'
@@ -118,7 +119,7 @@ try {
     if ($InitResp.result.protocolVersion -ne "2025-11-25") {
         throw "Unexpected negotiated protocolVersion: $($InitResp.result.protocolVersion)"
     }
-    if ($InitResp.result.serverInfo.name -ne "win-computer-use" -or $InitResp.result.serverInfo.version -ne "0.9.4") {
+    if ($InitResp.result.serverInfo.name -ne "win-computer-use" -or $InitResp.result.serverInfo.version -ne $ExpectedVersion) {
         throw "Unexpected initialize serverInfo: $($InitResp.result.serverInfo | ConvertTo-Json -Compress)"
     }
     $ToolNames = @($ToolsResp.result.tools | ForEach-Object { $_.name })
@@ -138,7 +139,7 @@ try {
         throw "computer_capabilities returned isError=true"
     }
     $CapData = $CapResp.result.content[0].text | ConvertFrom-Json
-    if ($CapData.server.name -ne "win-computer-use" -or $CapData.server.version -ne "0.9.4") {
+    if ($CapData.server.name -ne "win-computer-use" -or $CapData.server.version -ne $ExpectedVersion) {
         throw "Unexpected capabilities server info: $($CapData.server | ConvertTo-Json -Compress)"
     }
     if ($HelpResp.result.isError -ne $false) {

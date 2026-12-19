@@ -207,6 +207,7 @@ fn v09_find_text_returns_window_physical_coords_and_handles_view_region() {
             win_w: 800,
             win_h: 500,
             client_offset: [0, 0],
+            ..Default::default()
         })
         .unwrap();
 
@@ -267,6 +268,7 @@ fn v09_duplicate_preview_in_same_turn_dedups_inline_and_keeps_view_and_disk_file
             win_w: 64,
             win_h: 64,
             client_offset: [0, 0],
+            ..Default::default()
         })
         .unwrap();
 

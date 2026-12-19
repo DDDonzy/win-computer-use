@@ -82,6 +82,7 @@ fn make_params_with_source(
         win_w,
         win_h,
         client_offset,
+        ..Default::default()
     }
 }
 

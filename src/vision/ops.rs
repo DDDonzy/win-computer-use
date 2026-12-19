@@ -853,6 +853,7 @@ mod tests {
             win_w: w,
             win_h: h,
             client_offset: [0, 0],
+            scope: Default::default(),
         }
     }
 

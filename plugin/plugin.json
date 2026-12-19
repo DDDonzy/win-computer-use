@@ -1,7 +1,7 @@
 {
   "name": "win-computer-use",
   "displayName": "Win Computer Use",
-  "version": "0.9.4",
+  "version": "1.0.0",
   "description": "Universal pure-Rust single-binary Windows Computer Use MCP server with embedded RustPython sandbox, PerMonitorV2 1:1 capture, local vision/OCR, COM UIA, and non-intrusive background control.",
   "license": "MIT",
   "homepage": "https://github.com/DDDonzy/win-computer-use",

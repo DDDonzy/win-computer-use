@@ -776,6 +776,7 @@ mod tests {
                 win_w: w,
                 win_h: h,
                 client_offset: [0, 0],
+                scope: Default::default(),
             }
         }
     }
@@ -819,6 +820,7 @@ mod tests {
             win_w: 100,
             win_h: 60,
             client_offset: [0, 0],
+            scope: Default::default(),
         };
         let blank_res = img_ocr(&blank, None, target_lang).unwrap();
         assert!(blank_res.text.trim().is_empty());

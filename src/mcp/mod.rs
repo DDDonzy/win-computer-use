@@ -672,6 +672,8 @@ mod tests {
                     grid_step: None,
                     ruler_step: None,
                     ruler_margin: None,
+                    scope: crate::types::ActionScope::Window,
+                    screen_origin: None,
                 },
                 PreviewInfo {
                     view_id: "view_2".into(),
@@ -694,6 +696,8 @@ mod tests {
                     grid_step: None,
                     ruler_step: None,
                     ruler_margin: None,
+                    scope: crate::types::ActionScope::Window,
+                    screen_origin: None,
                 },
             ],
             telemetry: Telemetry {

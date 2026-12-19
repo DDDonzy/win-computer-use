@@ -3,7 +3,7 @@ use crate::error::{AppError, AppResult};
 use crate::platform::overlay::poll_esc_if_active;
 use crate::platform::wgc;
 use crate::platform::window::{OcclusionState, check_visual_occlusion, rect_from_win32};
-use crate::types::{CancelToken, CaptureInfo, CaptureSource, Rect, format_hwnd};
+use crate::types::{ActionScope, CancelToken, CaptureInfo, CaptureSource, Rect, format_hwnd};
 use crate::vision::image::NewImageParams;
 use crate::vision::ops::crop_rgba_slice;
 use crate::vision::store::ImageRegistry;
@@ -16,9 +16,11 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, DCX_CACHE, DCX_WINDOW, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    GetDCEx, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    GetDCEx, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
 };
@@ -754,6 +756,260 @@ pub fn capture_window_params(
         win_w: win_w as u32,
         win_h: win_h as u32,
         client_offset,
+        scope: ActionScope::Window,
+    })
+}
+
+fn capture_monitor_bitblt(mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> AppResult<Vec<u8>> {
+    let surface = DibSurface::new(mon_w, mon_h)?;
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return Err(AppError::win32(
+                "GetDC(None) failed during monitor screen_bitblt",
+            ));
+        }
+        let res = BitBlt(
+            surface.mem_dc,
+            0,
+            0,
+            mon_w,
+            mon_h,
+            Some(screen_dc),
+            mon_x,
+            mon_y,
+            SRCCOPY | CAPTUREBLT,
+        );
+        let _ = ReleaseDC(None, screen_dc);
+        res?;
+        Ok(surface.copy_bgra())
+    }
+}
+
+fn resolve_target_monitor(
+    anchor_hwnd: Option<isize>,
+    anchor_point: Option<[i32; 2]>,
+) -> AppResult<(HMONITOR, Rect, u32)> {
+    let hmon = unsafe {
+        if let Some(h) = anchor_hwnd.filter(|&v| v != 0) {
+            let win_hwnd = HWND(h as *mut c_void);
+            if !IsWindow(Some(win_hwnd)).as_bool() {
+                return Err(AppError::guardrail(
+                    "window_closed",
+                    format!("Window {} is closed or invalid", format_hwnd(h)),
+                ));
+            }
+            MonitorFromWindow(win_hwnd, MONITOR_DEFAULTTONEAREST)
+        } else if let Some([px, py]) = anchor_point {
+            MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        }
+    };
+    if hmon.is_invalid() {
+        return Err(AppError::win32("Failed to resolve target display monitor"));
+    }
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO) }.as_bool() {
+        return Err(AppError::win32("GetMonitorInfoW failed for target monitor"));
+    }
+    let bounds = rect_from_win32(mi.monitorInfo.rcMonitor);
+    if bounds.is_empty() {
+        return Err(AppError::win32("Target monitor has empty bounds"));
+    }
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let dpi = unsafe {
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
+            dpi_x
+        } else {
+            96
+        }
+    };
+    Ok((hmon, bounds, dpi))
+}
+
+/// Captures an entire monitor at 1:1 physical pixels (`scope="screen"`), using WGC monitor capture
+/// (with automatic HDR restoration) and optional GDI `screen_bitblt` fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_screen_params(
+    anchor_hwnd: Option<isize>,
+    anchor_point: Option<[i32; 2]>,
+    region: Option<Rect>,
+    method: &str,
+    allow_screen_fallback: bool,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> AppResult<NewImageParams> {
+    poll_esc_if_active();
+    if cancel.is_esc_cancelled() {
+        return Err(AppError::emergency_stop());
+    }
+    if cancel.is_client_cancelled() {
+        return Err(AppError::new("cancelled", "Capture cancelled by client"));
+    }
+    if Instant::now() >= deadline {
+        return Err(AppError::timeout("Screen capture timed out"));
+    }
+    if !matches!(method, "auto" | "wgc" | "screen_bitblt" | "bitblt") {
+        return Err(AppError::invalid_arg(format!(
+            "Unsupported capture method '{method}' for scope='screen' (expected 'auto', 'wgc', or 'screen_bitblt')"
+        )));
+    }
+
+    let (hmon, mon_rect, dpi) = resolve_target_monitor(anchor_hwnd, anchor_point)?;
+    let mon_x = mon_rect.x;
+    let mon_y = mon_rect.y;
+    let mon_w = mon_rect.w as i32;
+    let mon_h = mon_rect.h as i32;
+    let hmon_raw = hmon.0 as isize;
+    let method_owned = method.to_string();
+
+    let RawCaptureOutput {
+        used_method,
+        trusted_for_background,
+        bgra,
+    } = run_bounded_capture(capture_pool(), deadline, cancel, move || {
+        let hmon = HMONITOR(hmon_raw as *mut c_void);
+        match method_owned.as_str() {
+            "auto" => {
+                let color_info = wgc::query_monitor_color_info(hmon);
+                if let Ok(wgc_buf) =
+                    wgc::capture_wgc_monitor_with_color(hmon, mon_w, mon_h, color_info)
+                    && !is_bgra_blank(&wgc_buf)
+                {
+                    Ok(RawCaptureOutput {
+                        used_method: "wgc".to_string(),
+                        trusted_for_background: false,
+                        bgra: wgc_buf,
+                    })
+                } else if allow_screen_fallback {
+                    let blt_buf = capture_monitor_bitblt(mon_x, mon_y, mon_w, mon_h)?;
+                    Ok(RawCaptureOutput {
+                        used_method: "screen_bitblt".to_string(),
+                        trusted_for_background: false,
+                        bgra: blt_buf,
+                    })
+                } else {
+                    Err(AppError::guardrail(
+                        "capture_unavailable",
+                        "WGC monitor capture failed and screen_bitblt fallback is disabled",
+                    ))
+                }
+            }
+            "wgc" => {
+                let wgc_buf = wgc::capture_wgc_monitor(hmon, mon_w, mon_h)?;
+                Ok(RawCaptureOutput {
+                    used_method: "wgc".to_string(),
+                    trusted_for_background: false,
+                    bgra: wgc_buf,
+                })
+            }
+            "screen_bitblt" | "bitblt" => {
+                if !allow_screen_fallback {
+                    return Err(AppError::guardrail(
+                        "capture_unavailable",
+                        "screen_bitblt capture is disabled by --no-screen-fallback",
+                    ));
+                }
+                let blt_buf = capture_monitor_bitblt(mon_x, mon_y, mon_w, mon_h)?;
+                Ok(RawCaptureOutput {
+                    used_method: "screen_bitblt".to_string(),
+                    trusted_for_background: false,
+                    bgra: blt_buf,
+                })
+            }
+            _ => unreachable!(),
+        }
+    })?;
+
+    let mut rgba = bgra_dib_to_rgba(&bgra);
+    let mut img_w = mon_rect.w;
+    let mut img_h = mon_rect.h;
+    let mut origin_screen_x = mon_rect.x;
+    let mut origin_screen_y = mon_rect.y;
+    let mut window_offset_x = 0i32;
+    let mut window_offset_y = 0i32;
+
+    if let Some(r) = region {
+        if r.x < 0 || r.y < 0 || r.w == 0 || r.h == 0 {
+            return Err(AppError::invalid_arg(format!(
+                "Invalid capture region [{}, {}, {}, {}]",
+                r.x, r.y, r.w, r.h
+            )));
+        }
+        rgba = crop_rgba_slice(&rgba, img_w, img_h, r.x as u32, r.y as u32, r.w, r.h)?;
+        origin_screen_x = origin_screen_x.saturating_add(r.x);
+        origin_screen_y = origin_screen_y.saturating_add(r.y);
+        window_offset_x = window_offset_x.saturating_add(r.x);
+        window_offset_y = window_offset_y.saturating_add(r.y);
+        img_w = r.w;
+        img_h = r.h;
+    }
+
+    let source = CaptureSource::new(used_method, trusted_for_background);
+    Ok(NewImageParams {
+        width: img_w,
+        height: img_h,
+        rgba,
+        hwnd: 0,
+        origin_screen_x,
+        origin_screen_y,
+        window_offset_x,
+        window_offset_y,
+        dpi,
+        client_only: false,
+        source,
+        pid: 0,
+        win_w: mon_rect.w,
+        win_h: mon_rect.h,
+        client_offset: [0, 0],
+        scope: ActionScope::Screen,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn screen_capture_with_options(
+    store: &mut ImageRegistry,
+    anchor_hwnd: Option<isize>,
+    anchor_point: Option<[i32; 2]>,
+    region: Option<Rect>,
+    method: &str,
+    allow_screen_fallback: bool,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> AppResult<CaptureInfo> {
+    let params = capture_screen_params(
+        anchor_hwnd,
+        anchor_point,
+        region,
+        method,
+        allow_screen_fallback,
+        deadline,
+        cancel,
+    )?;
+    let img_w = params.width;
+    let img_h = params.height;
+    let origin_screen_x = params.origin_screen_x;
+    let origin_screen_y = params.origin_screen_y;
+    let dpi = params.dpi;
+    let used_method = params.source.method.clone();
+    let trusted_for_background = params.source.trusted_for_background;
+    let summary = store.insert(params)?;
+
+    Ok(CaptureInfo {
+        img_id: summary.img_id,
+        width: img_w,
+        height: img_h,
+        hwnd: 0,
+        hwnd_hex: format_hwnd(0),
+        rect: Rect::new(origin_screen_x, origin_screen_y, img_w, img_h),
+        client_offset: [0, 0],
+        dpi,
+        method: used_method,
+        trusted_for_background,
+        scope: ActionScope::Screen,
     })
 }
 
@@ -798,6 +1054,7 @@ pub fn win_capture_with_options(
         dpi,
         method: used_method,
         trusted_for_background,
+        scope: ActionScope::Window,
     })
 }
 

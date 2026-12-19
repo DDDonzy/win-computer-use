@@ -4,7 +4,9 @@ use crate::sandbox::args::{ArgExtractor, TargetHandle};
 use crate::sandbox::bindings::{EscGuard, StorageHostContext, system::sleep_bounded_checking_esc};
 use crate::sandbox::bridge::serialize_to_json;
 use crate::sandbox::registry::HostFunction;
-use crate::types::{CancelToken, DiffResult, ExecutionState, FindTextResult, PreviewInfo, Rect};
+use crate::types::{
+    ActionScope, CancelToken, DiffResult, ExecutionState, FindTextResult, PreviewInfo, Rect,
+};
 use crate::vision::{
     self, ocr,
     ops::resolve_region,
@@ -80,16 +82,15 @@ pub(crate) fn find_text_on_target(
                 cancel,
                 Some(&stop_check),
             )?;
-            let matches = ocr::match_ocr_phrases(
-                &ocr_res,
-                query,
-                exact,
-                img.window_offset_x,
-                img.window_offset_y,
-            )?;
+            let (off_x, off_y, coord_space) = if img.scope == ActionScope::Screen {
+                (img.origin_screen_x, img.origin_screen_y, "screen_physical")
+            } else {
+                (img.window_offset_x, img.window_offset_y, "window_physical")
+            };
+            let matches = ocr::match_ocr_phrases(&ocr_res, query, exact, off_x, off_y)?;
             Ok(FindTextResult {
                 matches,
-                coord_space: "window_physical".to_string(),
+                coord_space: coord_space.to_string(),
                 timed_out: false,
             })
         }
@@ -182,6 +183,123 @@ pub(crate) fn find_text_on_target(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn find_text_on_screen(
+    anchor_hwnd: Option<isize>,
+    query: &str,
+    region: Option<Rect>,
+    lang: Option<&str>,
+    exact: bool,
+    wait_timeout_ms: u64,
+    poll_ms: u64,
+    view: Option<&str>,
+    allow_screen_fallback: bool,
+    deadline: Instant,
+    timeout_ms: u64,
+    cancel: &CancelToken,
+    esc_guard: &EscGuard,
+    images: &mut ImageRegistry,
+    views: &ViewRegistry,
+) -> AppResult<FindTextResult> {
+    if query.trim().is_empty() {
+        return Err(AppError::invalid_arg("find_text query cannot be empty"));
+    }
+    let stop_check = || esc_guard.esc_fired_this_exec();
+    let (mapped_region, anchor_point) = if let Some(vid) = view {
+        let pv = views.get(vid)?;
+        if pv.scope != ActionScope::Screen {
+            return Err(AppError::guardrail(
+                "view_hwnd_mismatch",
+                format!(
+                    "Preview view '{vid}' has scope='window' and cannot be used with click_text(scope='screen')"
+                ),
+            ));
+        }
+        let pt = [
+            pv.base_screen_x.saturating_add(1),
+            pv.base_screen_y.saturating_add(1),
+        ];
+        (
+            Some(views.view_rect_to_physical(vid, Some(0), region)?),
+            Some(pt),
+        )
+    } else {
+        (region, None)
+    };
+    let wait_end = if wait_timeout_ms > 0 {
+        (Instant::now() + Duration::from_millis(wait_timeout_ms)).min(deadline)
+    } else {
+        Instant::now()
+    };
+    let poll_interval = poll_ms.clamp(40, 500);
+
+    loop {
+        sleep_bounded_checking_esc(
+            Duration::ZERO,
+            deadline,
+            timeout_ms,
+            cancel,
+            esc_guard.esc_seq_at_start,
+        )?;
+        let cap = capture::screen_capture_with_options(
+            images,
+            anchor_hwnd,
+            anchor_point,
+            None,
+            "auto",
+            allow_screen_fallback,
+            deadline,
+            cancel,
+        )?;
+        let img = images.get(&cap.img_id)?;
+        let eff_region = if view.is_some() {
+            mapped_region.map(|r| clamp_rect_to_bounds(r, img.width, img.height))
+        } else {
+            mapped_region
+        };
+        let ocr_res =
+            ocr::img_ocr_with_cancel(img, eff_region, lang, deadline, cancel, Some(&stop_check))?;
+        let matches = ocr::match_ocr_phrases(
+            &ocr_res,
+            query,
+            exact,
+            img.origin_screen_x,
+            img.origin_screen_y,
+        )?;
+        if !matches.is_empty() {
+            return Ok(FindTextResult {
+                matches,
+                coord_space: "screen_physical".to_string(),
+                timed_out: false,
+            });
+        }
+        if wait_timeout_ms == 0 {
+            return Ok(FindTextResult {
+                matches: Vec::new(),
+                coord_space: "screen_physical".to_string(),
+                timed_out: false,
+            });
+        }
+        let now = Instant::now();
+        if now >= wait_end {
+            return Ok(FindTextResult {
+                matches: Vec::new(),
+                coord_space: "screen_physical".to_string(),
+                timed_out: true,
+            });
+        }
+        let slice =
+            Duration::from_millis(poll_interval).min(wait_end.saturating_duration_since(now));
+        sleep_bounded_checking_esc(
+            slice,
+            deadline,
+            timeout_ms,
+            cancel,
+            esc_guard.esc_seq_at_start,
+        )?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     func: HostFunction,
     mut ext: ArgExtractor<'_>,
@@ -197,7 +315,7 @@ pub(crate) fn dispatch(
 ) -> AppResult<Value> {
     match func {
         HostFunction::Snap => {
-            let hwnd = ext.req_hwnd("hwnd")?;
+            let hwnd_opt = ext.opt_hwnd("hwnd")?.filter(|&h| h != 0);
             let region = ext.opt_rect("region")?;
             let max_dim = ext.default_u32("max_dim")?;
             let path = ext.opt_str("path")?;
@@ -205,64 +323,167 @@ pub(crate) fn dispatch(
             let view = ext.opt_view_id("view")?;
             let grid = ext.default_grid("grid")?;
             let ruler = ext.default_bool("ruler")?;
+            let scope_raw = ext.default_str("scope")?;
             ext.finish()?;
-            let mapped_region = if let Some(ref vid) = view {
-                Some(views.view_rect_to_physical(vid, Some(hwnd), region)?)
+
+            let parsed_scope = ActionScope::parse(&scope_raw)?;
+            let effective_scope = if parsed_scope == ActionScope::Window
+                && hwnd_opt.is_none()
+                && let Some(ref vid) = view
+                && views.get(vid).is_ok_and(|v| v.scope == ActionScope::Screen)
+            {
+                ActionScope::Screen
             } else {
-                region
+                parsed_scope
             };
-            let cap = capture::win_capture_with_options(
-                images,
-                hwnd,
-                None,
-                false,
-                "auto",
-                storage_ctx.allow_screen_fallback,
-                deadline,
-                cancel,
-            )?;
-            let effective_region = if view.is_some() {
-                mapped_region.map(|r| clamp_rect_to_bounds(r, cap.width, cap.height))
-            } else {
-                mapped_region
-            };
-            let mut preview = image_store::img_for_ai_with_overlay(
-                images,
-                views,
-                &cap.img_id,
-                effective_region,
-                max_dim,
-                path.as_deref(),
-                None,
-                overwrite,
-                Some(storage_ctx.previews_dir),
-                Some(storage_ctx.allowed_roots),
-                grid,
-                ruler,
-            )?;
-            let popups = win32_window::list_popups_for_window(hwnd);
-            if !popups.is_empty() {
-                preview.popups = popups.clone();
-                views.attach_last_pending_popups(popups);
+
+            match effective_scope {
+                ActionScope::Window => {
+                    let Some(hwnd) = hwnd_opt else {
+                        return Err(AppError::invalid_arg(
+                            "snap() with scope='window' requires 'hwnd' (pass scope='screen' to capture the full screen)",
+                        ));
+                    };
+                    let mapped_region = if let Some(ref vid) = view {
+                        Some(views.view_rect_to_physical(vid, Some(hwnd), region)?)
+                    } else {
+                        region
+                    };
+                    let cap = capture::win_capture_with_options(
+                        images,
+                        hwnd,
+                        None,
+                        false,
+                        "auto",
+                        storage_ctx.allow_screen_fallback,
+                        deadline,
+                        cancel,
+                    )?;
+                    let effective_region = if view.is_some() {
+                        mapped_region.map(|r| clamp_rect_to_bounds(r, cap.width, cap.height))
+                    } else {
+                        mapped_region
+                    };
+                    let mut preview = image_store::img_for_ai_with_overlay(
+                        images,
+                        views,
+                        &cap.img_id,
+                        effective_region,
+                        max_dim,
+                        path.as_deref(),
+                        None,
+                        overwrite,
+                        Some(storage_ctx.previews_dir),
+                        Some(storage_ctx.allowed_roots),
+                        grid,
+                        ruler,
+                    )?;
+                    let popups = win32_window::list_popups_for_window(hwnd);
+                    if !popups.is_empty() {
+                        preview.popups = popups.clone();
+                        views.attach_last_pending_popups(popups);
+                    }
+                    serialize_preview_for_python(&preview)
+                }
+                ActionScope::Screen => {
+                    let (mapped_region, anchor_point) = if let Some(ref vid) = view {
+                        let pv = views.get(vid)?;
+                        if pv.scope != ActionScope::Screen {
+                            return Err(AppError::guardrail(
+                                "view_hwnd_mismatch",
+                                format!(
+                                    "Preview view '{vid}' has scope='window' and cannot be used with snap(scope='screen')"
+                                ),
+                            ));
+                        }
+                        let pt = [
+                            pv.base_screen_x.saturating_add(1),
+                            pv.base_screen_y.saturating_add(1),
+                        ];
+                        (
+                            Some(views.view_rect_to_physical(vid, Some(0), region)?),
+                            Some(pt),
+                        )
+                    } else {
+                        (region, None)
+                    };
+                    let cap = capture::screen_capture_with_options(
+                        images,
+                        hwnd_opt,
+                        anchor_point,
+                        None,
+                        "auto",
+                        storage_ctx.allow_screen_fallback,
+                        deadline,
+                        cancel,
+                    )?;
+                    let effective_region = if view.is_some() {
+                        mapped_region.map(|r| clamp_rect_to_bounds(r, cap.width, cap.height))
+                    } else {
+                        mapped_region
+                    };
+                    let preview = image_store::img_for_ai_with_overlay(
+                        images,
+                        views,
+                        &cap.img_id,
+                        effective_region,
+                        max_dim,
+                        path.as_deref(),
+                        None,
+                        overwrite,
+                        Some(storage_ctx.previews_dir),
+                        Some(storage_ctx.allowed_roots),
+                        grid,
+                        ruler,
+                    )?;
+                    serialize_preview_for_python(&preview)
+                }
             }
-            serialize_preview_for_python(&preview)
         }
         HostFunction::WinCapture => {
-            let hwnd = ext.req_hwnd("hwnd")?;
+            let hwnd_opt = ext.opt_hwnd("hwnd")?.filter(|&h| h != 0);
             let region = ext.opt_rect("region")?;
             let client_only = ext.default_bool("client_only")?;
             let method = ext.default_str("method")?;
+            let scope_raw = ext.default_str("scope")?;
             ext.finish()?;
-            let cap = capture::win_capture_with_options(
-                images,
-                hwnd,
-                region,
-                client_only,
-                &method,
-                storage_ctx.allow_screen_fallback,
-                deadline,
-                cancel,
-            )?;
+            let scope = ActionScope::parse(&scope_raw)?;
+            let cap = match scope {
+                ActionScope::Window => {
+                    let Some(hwnd) = hwnd_opt else {
+                        return Err(AppError::invalid_arg(
+                            "win_capture() with scope='window' requires 'hwnd' (pass scope='screen' to capture the full screen)",
+                        ));
+                    };
+                    capture::win_capture_with_options(
+                        images,
+                        hwnd,
+                        region,
+                        client_only,
+                        &method,
+                        storage_ctx.allow_screen_fallback,
+                        deadline,
+                        cancel,
+                    )?
+                }
+                ActionScope::Screen => {
+                    if client_only {
+                        return Err(AppError::invalid_arg(
+                            "win_capture(client_only=True) is only supported with scope='window'",
+                        ));
+                    }
+                    capture::screen_capture_with_options(
+                        images,
+                        hwnd_opt,
+                        None,
+                        region,
+                        &method,
+                        storage_ctx.allow_screen_fallback,
+                        deadline,
+                        cancel,
+                    )?
+                }
+            };
             serialize_to_json(&cap)
         }
         HostFunction::ImgSave => {

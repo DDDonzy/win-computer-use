@@ -1,4 +1,4 @@
-pub use crate::types::{CaptureSource, StoredImageSummary, format_hwnd};
+pub use crate::types::{ActionScope, CaptureSource, StoredImageSummary, format_hwnd};
 
 #[derive(Debug, Clone)]
 pub struct StoredImage {
@@ -18,6 +18,7 @@ pub struct StoredImage {
     pub win_w: u32,
     pub win_h: u32,
     pub client_offset: [i32; 2],
+    pub scope: ActionScope,
 }
 
 impl StoredImage {
@@ -60,6 +61,7 @@ pub struct NewImageParams {
     pub win_w: u32,
     pub win_h: u32,
     pub client_offset: [i32; 2],
+    pub scope: ActionScope,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +75,10 @@ pub struct PreviewView {
     pub client_offset: [i32; 2],
     pub dpi: u32,
     pub source: CaptureSource,
+    pub scope: ActionScope,
+    /// Virtual-desktop screen origin of the capture canvas (`mon_x, mon_y` for `scope="screen"`).
+    pub base_screen_x: i32,
+    pub base_screen_y: i32,
     pub src_win_x: i32,
     pub src_win_y: i32,
     pub src_w: u32,

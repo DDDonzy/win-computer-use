@@ -11,7 +11,7 @@ pub use release_guard::InputReleaseGuard;
 pub use takeover::{
     SendInputFailure, SessionInputPrefs, Tier3ProcessMutex, TurnCleanupReport, TurnInputLease,
     check_esc_key, dispatch_send_input, is_emergency_stopped, is_esc_suppressed,
-    reset_emergency_stop, window_class_prefers_foreground,
+    reset_emergency_stop,
 };
 
 use crate::error::{AppError, AppResult};
@@ -1507,6 +1507,619 @@ pub fn win_scroll_with_context(
         x: Some(x),
         y: Some(y),
         detail: append_cleanup_to_detail(None, &cleanup_errors),
+        verified: None,
+        changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
+    })
+}
+
+/// Global virtual-desktop Tier 3 click (`scope="screen"`) at absolute physical screen `(sx, sy)`.
+#[allow(clippy::too_many_arguments)]
+pub fn screen_click_with_context(
+    sx: i32,
+    sy: i32,
+    button: &str,
+    clicks: u32,
+    modifiers: Option<&str>,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
+    cleanup_sink: &mut Vec<String>,
+) -> AppResult<ActionResult> {
+    ensure_not_stopped_with_cancel(deadline, cancel)?;
+    let btn = parse_mouse_button(button)?;
+    let mod_vks = match modifiers {
+        Some(m) => parse_modifier_keys(m)?,
+        None => Vec::new(),
+    };
+    let guard = ForegroundSession::enter_screen(deadline, cancel, lease, cleanup_sink)?;
+    let (vx, vy, vw, vh) = current_virtual_screen_bounds();
+    let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
+    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let (down_flag, up_flag) = sendinput_mouse_flags(btn);
+    let mut release_guard = InputReleaseGuard::new();
+
+    if !mod_vks.is_empty() {
+        let mod_downs: Vec<_> = mod_vks
+            .iter()
+            .map(|&vk| make_key_input(vk, false))
+            .collect();
+        match dispatch_send_input(&mod_downs) {
+            Ok(_) => {
+                for &vk in &mod_vks {
+                    release_guard.record_tier3_key(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().take(fail.sent) {
+                    release_guard.record_tier3_key(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+        if let Err(err) = sleep_checking_esc_and_cancel(12, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+    }
+
+    if clicks == 0 {
+        if let Err(fail) = dispatch_send_input(&[make_mouse_input(nx, ny, 0, move_flags)]) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+    } else {
+        for idx in 0..clicks {
+            if let Err(err) = ensure_not_stopped_with_cancel(deadline, cancel) {
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(append_cleanup_to_err(err, &errs));
+            }
+            let batch = [
+                make_mouse_input(nx, ny, 0, move_flags),
+                make_mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+                make_mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+            ];
+            if let Err(fail) = dispatch_send_input(&batch) {
+                if fail.sent == 2 {
+                    release_guard.record_tier3_mouse(btn, nx, ny);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+            if idx + 1 < clicks
+                && let Err(err) = sleep_checking_esc_and_cancel(35, deadline, cancel)
+            {
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(append_cleanup_to_err(err, &errs));
+            }
+        }
+    }
+
+    if !mod_vks.is_empty() {
+        if let Err(err) = sleep_checking_esc_and_cancel(8, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+        let mod_ups: Vec<_> = mod_vks
+            .iter()
+            .rev()
+            .map(|&vk| make_key_input(vk, true))
+            .collect();
+        match dispatch_send_input(&mod_ups) {
+            Ok(_) => {
+                for &vk in mod_vks.iter().rev() {
+                    release_guard.mark_key_released(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().rev().take(fail.sent) {
+                    release_guard.mark_key_released(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+    }
+
+    if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
+        let mut errs = release_guard.release_all();
+        errs.extend(guard.finish());
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(append_cleanup_to_err(err, &errs));
+    }
+
+    let takeover_ms = guard.elapsed_ms();
+    let cleanup_errors = guard.finish();
+    cleanup_sink.extend(cleanup_errors.iter().cloned());
+
+    let mut detail_parts = vec!["scope=screen".to_string()];
+    if let Some(m) = modifiers.filter(|s| !s.trim().is_empty()) {
+        detail_parts.push(format!("modifiers={}", m.trim()));
+    }
+    Ok(ActionResult {
+        ok: true,
+        tier: 3,
+        method: "win32_screen_click".to_string(),
+        hwnd: 0,
+        hwnd_hex: format_hwnd(0),
+        takeover_used: true,
+        takeover_ms,
+        x: Some(sx),
+        y: Some(sy),
+        detail: append_cleanup_to_detail(Some(detail_parts.join("; ")), &cleanup_errors),
+        verified: None,
+        changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
+    })
+}
+
+/// Global virtual-desktop Tier 3 low-level mouse action (`"move"`, `"down"`, `"up"`) at absolute
+/// physical screen `(sx, sy)` without stealing focus or interrupting active drags.
+#[allow(clippy::too_many_arguments)]
+pub fn screen_mouse_with_context(
+    sx: i32,
+    sy: i32,
+    action: &str,
+    button: &str,
+    modifiers: Option<&str>,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelToken>,
+    lease: &mut TurnInputLease,
+    cleanup_sink: &mut Vec<String>,
+) -> AppResult<ActionResult> {
+    ensure_not_stopped_with_cancel(deadline, cancel)?;
+    lease.check_mouse_hold_timeout(cleanup_sink)?;
+
+    let act = match action.trim().to_ascii_lowercase().as_str() {
+        "" | "move" | "hover" => "move",
+        "down" | "press" => "down",
+        "up" | "release" => "up",
+        other => {
+            return Err(AppError::invalid_arg(format!(
+                "Invalid win_mouse action '{other}'; expected 'move', 'down', or 'up'"
+            )));
+        }
+    };
+    let btn = parse_mouse_button(button)?;
+    let mod_vks = match modifiers {
+        Some(m) => parse_modifier_keys(m)?,
+        None => Vec::new(),
+    };
+    let (vx, vy, vw, vh) = current_virtual_screen_bounds();
+    let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
+    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+    match act {
+        "move" => {
+            let held = lease.held_inputs().last_held_mouse();
+            let guard =
+                ForegroundSession::enter_screen(deadline, cancel, Some(lease), cleanup_sink)?;
+            if let Err(fail) = dispatch_send_input(&[make_mouse_input(nx, ny, 0, move_flags)]) {
+                let errs = guard.finish();
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+            if let Some(HeldInputEntry::Tier3Mouse { button: b, .. }) = held {
+                lease.held_inputs_mut().update_held_mouse_pos(b, nx, ny);
+            }
+            let takeover_ms = guard.elapsed_ms();
+            let cleanup_errors = guard.finish();
+            cleanup_sink.extend(cleanup_errors.iter().cloned());
+            Ok(ActionResult {
+                ok: true,
+                tier: 3,
+                method: "win32_screen_mouse_move".to_string(),
+                hwnd: 0,
+                hwnd_hex: format_hwnd(0),
+                takeover_used: true,
+                takeover_ms,
+                x: Some(sx),
+                y: Some(sy),
+                detail: append_cleanup_to_detail(Some("scope=screen".to_string()), &cleanup_errors),
+                verified: None,
+                changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
+            })
+        }
+        "down" => {
+            let guard =
+                ForegroundSession::enter_screen(deadline, cancel, Some(lease), cleanup_sink)?;
+            if !mod_vks.is_empty() {
+                let mod_downs: Vec<_> = mod_vks
+                    .iter()
+                    .map(|&vk| make_key_input(vk, false))
+                    .collect();
+                match dispatch_send_input(&mod_downs) {
+                    Ok(_) => {
+                        for &vk in &mod_vks {
+                            lease.held_inputs_mut().record_tier3_key(vk.0);
+                        }
+                    }
+                    Err(fail) => {
+                        for &vk in mod_vks.iter().take(fail.sent) {
+                            lease.held_inputs_mut().record_tier3_key(vk.0);
+                        }
+                        return Err(fail.into_app_error(&[]));
+                    }
+                }
+                sleep_checking_esc_and_cancel(12, deadline, cancel)?;
+            }
+            let (down_flag, _) = sendinput_mouse_flags(btn);
+            let batch = [
+                make_mouse_input(nx, ny, 0, move_flags),
+                make_mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+            ];
+            match dispatch_send_input(&batch) {
+                Ok(_) => {
+                    lease.held_inputs_mut().record_tier3_mouse(btn, nx, ny);
+                    lease.mark_mouse_hold_started(0);
+                }
+                Err(fail) => {
+                    if fail.sent >= 2 {
+                        lease.held_inputs_mut().record_tier3_mouse(btn, nx, ny);
+                        lease.mark_mouse_hold_started(0);
+                    }
+                    return Err(fail.into_app_error(&[]));
+                }
+            }
+            let takeover_ms = guard.elapsed_ms();
+            let cleanup_errors = guard.finish();
+            cleanup_sink.extend(cleanup_errors.iter().cloned());
+            let mut detail_parts = vec!["scope=screen".to_string()];
+            if let Some(m) = modifiers.filter(|s| !s.trim().is_empty()) {
+                detail_parts.push(format!("modifiers={}", m.trim()));
+            }
+            Ok(ActionResult {
+                ok: true,
+                tier: 3,
+                method: "win32_screen_mouse_down".to_string(),
+                hwnd: 0,
+                hwnd_hex: format_hwnd(0),
+                takeover_used: true,
+                takeover_ms,
+                x: Some(sx),
+                y: Some(sy),
+                detail: append_cleanup_to_detail(Some(detail_parts.join("; ")), &cleanup_errors),
+                verified: None,
+                changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
+            })
+        }
+        "up" => {
+            let guard =
+                ForegroundSession::enter_screen(deadline, cancel, Some(lease), cleanup_sink)?;
+            let (_, up_flag) = sendinput_mouse_flags(btn);
+            let batch = [
+                make_mouse_input(nx, ny, 0, move_flags),
+                make_mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+            ];
+            if let Err(fail) = dispatch_send_input(&batch) {
+                let errs = guard.finish();
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+            lease.held_inputs_mut().mark_mouse_released(btn);
+            lease.clear_mouse_hold_if_none();
+            if !lease.has_held_mouse() && !lease.held_inputs().is_empty() {
+                let mod_errs = lease.held_inputs_mut().release_all();
+                cleanup_sink.extend(mod_errs);
+            }
+            let takeover_ms = guard.elapsed_ms();
+            let cleanup_errors = guard.finish();
+            cleanup_sink.extend(cleanup_errors.iter().cloned());
+            Ok(ActionResult {
+                ok: true,
+                tier: 3,
+                method: "win32_screen_mouse_up".to_string(),
+                hwnd: 0,
+                hwnd_hex: format_hwnd(0),
+                takeover_used: true,
+                takeover_ms,
+                x: Some(sx),
+                y: Some(sy),
+                detail: append_cleanup_to_detail(Some("scope=screen".to_string()), &cleanup_errors),
+                verified: None,
+                changed_pixels: None,
+                popups: Vec::new(),
+                matched_text: None,
+                matched_bbox: None,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Global virtual-desktop Tier 3 interpolated drag (`scope="screen"`) from `(sx1, sy1)` to `(sx2, sy2)`.
+#[allow(clippy::too_many_arguments)]
+pub fn screen_drag_with_context(
+    sx1: i32,
+    sy1: i32,
+    sx2: i32,
+    sy2: i32,
+    button: &str,
+    steps: u32,
+    step_delay_ms: u64,
+    modifiers: Option<&str>,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
+    cleanup_sink: &mut Vec<String>,
+) -> AppResult<ActionResult> {
+    ensure_not_stopped_with_cancel(deadline, cancel)?;
+    let btn = parse_mouse_button(button)?;
+    let mod_vks = match modifiers {
+        Some(m) => parse_modifier_keys(m)?,
+        None => Vec::new(),
+    };
+    let steps = steps.clamp(1, 200);
+    let step_delay_ms = step_delay_ms.min(200);
+
+    let guard = ForegroundSession::enter_screen(deadline, cancel, lease, cleanup_sink)?;
+    let (vx, vy, vw, vh) = current_virtual_screen_bounds();
+    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let (down_flag, up_flag) = sendinput_mouse_flags(btn);
+    let (nx1, ny1) = normalize_virtual_screen_coord(sx1, sy1, vx, vy, vw, vh);
+    let (nx2, ny2) = normalize_virtual_screen_coord(sx2, sy2, vx, vy, vw, vh);
+    let mut release_guard = InputReleaseGuard::new();
+
+    if !mod_vks.is_empty() {
+        let mod_downs: Vec<_> = mod_vks
+            .iter()
+            .map(|&vk| make_key_input(vk, false))
+            .collect();
+        match dispatch_send_input(&mod_downs) {
+            Ok(_) => {
+                for &vk in &mod_vks {
+                    release_guard.record_tier3_key(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().take(fail.sent) {
+                    release_guard.record_tier3_key(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+        if let Err(err) = sleep_checking_esc_and_cancel(12, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+    }
+
+    if let Err(fail) = dispatch_send_input(&[make_mouse_input(nx1, ny1, 0, move_flags)]) {
+        let mut errs = release_guard.release_all();
+        errs.extend(guard.finish());
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(fail.into_app_error(&errs));
+    }
+    if let Err(err) = sleep_checking_esc_and_cancel(30, deadline, cancel) {
+        let mut errs = release_guard.release_all();
+        errs.extend(guard.finish());
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(append_cleanup_to_err(err, &errs));
+    }
+
+    match dispatch_send_input(&[make_mouse_input(
+        nx1,
+        ny1,
+        0,
+        down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )]) {
+        Ok(_) => release_guard.record_tier3_mouse(btn, nx1, ny1),
+        Err(fail) => {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+    }
+
+    for s in 1..=steps {
+        if let Err(err) = ensure_not_stopped_with_cancel(deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+        let t = (s as f64) / (steps as f64);
+        let ix = (sx1 as f64 + (sx2 - sx1) as f64 * t).round() as i32;
+        let iy = (sy1 as f64 + (sy2 - sy1) as f64 * t).round() as i32;
+        let (nix, niy) = normalize_virtual_screen_coord(ix, iy, vx, vy, vw, vh);
+        if let Err(fail) = dispatch_send_input(&[make_mouse_input(nix, niy, 0, move_flags)]) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+        if step_delay_ms > 0
+            && let Err(err) = sleep_checking_esc_and_cancel(step_delay_ms, deadline, cancel)
+        {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+    }
+
+    match dispatch_send_input(&[make_mouse_input(
+        nx2,
+        ny2,
+        0,
+        up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )]) {
+        Ok(_) => release_guard.mark_mouse_released(btn),
+        Err(fail) => {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(fail.into_app_error(&errs));
+        }
+    }
+
+    if !mod_vks.is_empty() {
+        if let Err(err) = sleep_checking_esc_and_cancel(8, deadline, cancel) {
+            let mut errs = release_guard.release_all();
+            errs.extend(guard.finish());
+            cleanup_sink.extend(errs.iter().cloned());
+            return Err(append_cleanup_to_err(err, &errs));
+        }
+        let mod_ups: Vec<_> = mod_vks
+            .iter()
+            .rev()
+            .map(|&vk| make_key_input(vk, true))
+            .collect();
+        match dispatch_send_input(&mod_ups) {
+            Ok(_) => {
+                for &vk in mod_vks.iter().rev() {
+                    release_guard.mark_key_released(vk.0);
+                }
+            }
+            Err(fail) => {
+                for &vk in mod_vks.iter().rev().take(fail.sent) {
+                    release_guard.mark_key_released(vk.0);
+                }
+                let mut errs = release_guard.release_all();
+                errs.extend(guard.finish());
+                cleanup_sink.extend(errs.iter().cloned());
+                return Err(fail.into_app_error(&errs));
+            }
+        }
+    }
+
+    if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
+        let mut errs = release_guard.release_all();
+        errs.extend(guard.finish());
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(append_cleanup_to_err(err, &errs));
+    }
+
+    let takeover_ms = guard.elapsed_ms();
+    let cleanup_errors = guard.finish();
+    cleanup_sink.extend(cleanup_errors.iter().cloned());
+
+    let mut detail = format!("scope=screen; steps={steps}");
+    if let Some(m) = modifiers.filter(|s| !s.trim().is_empty()) {
+        detail.push_str(&format!(" modifiers={}", m.trim()));
+    }
+    Ok(ActionResult {
+        ok: true,
+        tier: 3,
+        method: "win32_screen_drag".to_string(),
+        hwnd: 0,
+        hwnd_hex: format_hwnd(0),
+        takeover_used: true,
+        takeover_ms,
+        x: Some(sx2),
+        y: Some(sy2),
+        detail: append_cleanup_to_detail(Some(detail), &cleanup_errors),
+        verified: None,
+        changed_pixels: None,
+        popups: Vec::new(),
+        matched_text: None,
+        matched_bbox: None,
+    })
+}
+
+/// Global virtual-desktop Tier 3 wheel scroll (`scope="screen"`) at absolute physical screen `(sx, sy)`.
+#[allow(clippy::too_many_arguments)]
+pub fn screen_scroll_with_context(
+    sx: i32,
+    sy: i32,
+    delta_y: i32,
+    delta_x: i32,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelToken>,
+    lease: Option<&mut TurnInputLease>,
+    cleanup_sink: &mut Vec<String>,
+) -> AppResult<ActionResult> {
+    ensure_not_stopped_with_cancel(deadline, cancel)?;
+    let guard = ForegroundSession::enter_screen(deadline, cancel, lease, cleanup_sink)?;
+    let (vx, vy, vw, vh) = current_virtual_screen_bounds();
+    let (nx, ny) = normalize_virtual_screen_coord(sx, sy, vx, vy, vw, vh);
+    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+    let mut events = vec![make_mouse_input(nx, ny, 0, move_flags)];
+    if delta_y != 0 {
+        events.push(make_mouse_input(nx, ny, delta_y as u32, MOUSEEVENTF_WHEEL));
+    }
+    if delta_x != 0 {
+        events.push(make_mouse_input(nx, ny, delta_x as u32, MOUSEEVENTF_HWHEEL));
+    }
+    if let Err(fail) = dispatch_send_input(&events) {
+        let errs = guard.finish();
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(fail.into_app_error(&errs));
+    }
+    if let Err(err) = sleep_checking_esc_and_cancel(15, deadline, cancel) {
+        let errs = guard.finish();
+        cleanup_sink.extend(errs.iter().cloned());
+        return Err(append_cleanup_to_err(err, &errs));
+    }
+    let takeover_ms = guard.elapsed_ms();
+    let cleanup_errors = guard.finish();
+    cleanup_sink.extend(cleanup_errors.iter().cloned());
+
+    Ok(ActionResult {
+        ok: true,
+        tier: 3,
+        method: "win32_screen_scroll".to_string(),
+        hwnd: 0,
+        hwnd_hex: format_hwnd(0),
+        takeover_used: true,
+        takeover_ms,
+        x: Some(sx),
+        y: Some(sy),
+        detail: append_cleanup_to_detail(Some("scope=screen".to_string()), &cleanup_errors),
         verified: None,
         changed_pixels: None,
         popups: Vec::new(),

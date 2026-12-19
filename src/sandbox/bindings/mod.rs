@@ -13,7 +13,7 @@ use crate::platform::{
 use crate::sandbox::args::{ArgExtractor, round_f64_to_i32};
 use crate::sandbox::bridge::{SandboxCallArgs, SharedStdoutBuffer};
 use crate::sandbox::registry::{HostFunction, find_spec};
-use crate::types::{CancelToken, ExecutionState, Rect, Telemetry, format_hwnd};
+use crate::types::{ActionScope, CancelToken, ExecutionState, Rect, Telemetry, format_hwnd};
 use crate::vision::image::PreviewView;
 use crate::vision::store::{ImageRegistry, ViewRegistry};
 use serde_json::Value;
@@ -361,6 +361,182 @@ pub(crate) fn dispatch_host_call(
 
         HostFunction::SysPaths | HostFunction::Help => {
             system::dispatch(func, ext, storage_ctx.max_turn_ms)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedInputPoint {
+    /// Window-local physical `(x, y)` relative to `hwnd` top-left.
+    WindowLocal { hwnd: isize, x: i32, y: i32 },
+    /// Global virtual-desktop physical screen `(x, y)`.
+    Screen {
+        x: i32,
+        y: i32,
+        anchor_hwnd: Option<isize>,
+        inside_anchor: bool,
+    },
+}
+
+/// Linearly maps preview coordinates `(px, py)` into capture-local physical pixels without
+/// clamping or rejecting out-of-window points (used when `scope="screen"` extrapolates from a
+/// window or monitor preview).
+pub fn map_preview_point_unclamped(view: &PreviewView, px: f64, py: f64) -> AppResult<(i32, i32)> {
+    if !px.is_finite() || !py.is_finite() {
+        return Err(AppError::invalid_arg("Coordinates must be finite numbers"));
+    }
+    if view.src_w == 0 || view.src_h == 0 || view.out_w == 0 || view.out_h == 0 {
+        return Err(AppError::internal("Preview view has zero dimensions"));
+    }
+    let mx = if view.out_w == view.src_w && view.out_h == view.src_h {
+        round_f64_to_i32(px, "x")?
+    } else {
+        let mapped = ((px + 0.5) * (view.src_w as f64) / (view.out_w as f64)) - 0.5;
+        round_f64_to_i32(mapped, "x")?
+    };
+    let my = if view.out_w == view.src_w && view.out_h == view.src_h {
+        round_f64_to_i32(py, "y")?
+    } else {
+        let mapped = ((py + 0.5) * (view.src_h as f64) / (view.out_h as f64)) - 0.5;
+        round_f64_to_i32(mapped, "y")?
+    };
+    Ok((
+        view.src_win_x.saturating_add(mx),
+        view.src_win_y.saturating_add(my),
+    ))
+}
+
+/// Resolves `(x, y)` for `win_click`/`win_mouse`/`win_drag`/`win_scroll` under `scope="window"`
+/// (strict window bounds) or `scope="screen"` (global screen coords or unclamped extrapolation).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_input_point_with_scope(
+    views: &ViewRegistry,
+    view_id: Option<&str>,
+    hwnd: Option<isize>,
+    x: f64,
+    y: f64,
+    mode: InputMode,
+    scope: ActionScope,
+    fn_name: &str,
+) -> AppResult<ResolvedInputPoint> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(AppError::invalid_arg("Coordinates must be finite numbers"));
+    }
+    let non_zero_hwnd = hwnd.filter(|&h| h != 0);
+
+    // If caller passed a screen-scoped preview with hwnd=None, honor its screen scope directly.
+    let effective_scope = if scope == ActionScope::Window
+        && non_zero_hwnd.is_none()
+        && let Some(vid) = view_id
+        && views.get(vid).is_ok_and(|v| v.scope == ActionScope::Screen)
+    {
+        ActionScope::Screen
+    } else {
+        scope
+    };
+
+    match effective_scope {
+        ActionScope::Window => {
+            let Some(h) = non_zero_hwnd else {
+                return Err(AppError::invalid_arg(format!(
+                    "{fn_name}() with scope='window' requires a target hwnd (pass scope='screen' for global screen coordinates)"
+                )));
+            };
+            if let Some(vid) = view_id {
+                let view = views.get(vid)?;
+                if view.scope == ActionScope::Screen {
+                    return Err(AppError::guardrail(
+                        "view_hwnd_mismatch",
+                        format!(
+                            "Preview view '{vid}' has scope='screen' and cannot be used with scope='window'; pass scope='screen'"
+                        ),
+                    ));
+                }
+            }
+            let [px, py] = resolve_point_with_view(views, view_id, h, x, y, mode)?;
+            Ok(ResolvedInputPoint::WindowLocal {
+                hwnd: h,
+                x: px,
+                y: py,
+            })
+        }
+        ActionScope::Screen => {
+            if let Some(vid) = view_id {
+                let view = views.get(vid)?;
+                if view.scope == ActionScope::Screen {
+                    let (rel_x, rel_y) = map_preview_point_unclamped(view, x, y)?;
+                    let sx = view.base_screen_x.saturating_add(rel_x);
+                    let sy = view.base_screen_y.saturating_add(rel_y);
+                    return Ok(ResolvedInputPoint::Screen {
+                        x: sx,
+                        y: sy,
+                        anchor_hwnd: non_zero_hwnd,
+                        inside_anchor: false,
+                    });
+                }
+                let anchor_h = match non_zero_hwnd {
+                    Some(h) => {
+                        if view.hwnd != h {
+                            return Err(AppError::guardrail(
+                                "view_hwnd_mismatch",
+                                format!(
+                                    "Preview view '{vid}' belongs to hwnd {}, not {}",
+                                    format_hwnd(view.hwnd),
+                                    format_hwnd(h)
+                                ),
+                            ));
+                        }
+                        h
+                    }
+                    None => view.hwnd,
+                };
+                let live = query_live_window_geometry(anchor_h);
+                check_view_freshness(view, &live)?;
+                let (phys_x, phys_y) = map_preview_point_unclamped(view, x, y)?;
+                let sx = live.rect.x.saturating_add(phys_x);
+                let sy = live.rect.y.saturating_add(phys_y);
+                let inside_anchor = phys_x >= 0
+                    && phys_y >= 0
+                    && (phys_x as u32) < live.rect.w
+                    && (phys_y as u32) < live.rect.h;
+                Ok(ResolvedInputPoint::Screen {
+                    x: sx,
+                    y: sy,
+                    anchor_hwnd: Some(anchor_h),
+                    inside_anchor,
+                })
+            } else if let Some(h) = non_zero_hwnd {
+                let live = query_live_window_geometry(h);
+                if !live.exists {
+                    return Err(AppError::guardrail(
+                        "window_closed",
+                        format!("Window {} is closed or invalid", format_hwnd(h)),
+                    ));
+                }
+                let phys_x = round_f64_to_i32(x, "x")?;
+                let phys_y = round_f64_to_i32(y, "y")?;
+                let sx = live.rect.x.saturating_add(phys_x);
+                let sy = live.rect.y.saturating_add(phys_y);
+                let inside_anchor = phys_x >= 0
+                    && phys_y >= 0
+                    && (phys_x as u32) < live.rect.w
+                    && (phys_y as u32) < live.rect.h;
+                Ok(ResolvedInputPoint::Screen {
+                    x: sx,
+                    y: sy,
+                    anchor_hwnd: Some(h),
+                    inside_anchor,
+                })
+            } else {
+                let sx = round_f64_to_i32(x, "x")?;
+                let sy = round_f64_to_i32(y, "y")?;
+                Ok(ResolvedInputPoint::Screen {
+                    x: sx,
+                    y: sy,
+                    anchor_hwnd: None,
+                    inside_anchor: false,
+                })
+            }
         }
     }
 }

@@ -461,6 +461,7 @@ impl ImageRegistry {
             win_w: params.win_w,
             win_h: params.win_h,
             client_offset: params.client_offset,
+            scope: params.scope,
         };
         let summary = stored.summary();
         self.total_bytes += stored.rgba.len();
@@ -717,6 +718,8 @@ impl ViewRegistry {
         let src_win_x = img.window_offset_x.saturating_add(roi_x as i32);
         let src_win_y = img.window_offset_y.saturating_add(roi_y as i32);
 
+        let base_screen_x = img.origin_screen_x.saturating_sub(img.window_offset_x);
+        let base_screen_y = img.origin_screen_y.saturating_sub(img.window_offset_y);
         let view = PreviewView {
             view_id: view_id.clone(),
             img_id: img.id.clone(),
@@ -727,6 +730,9 @@ impl ViewRegistry {
             client_offset: img.client_offset,
             dpi: img.dpi,
             source: img.source.clone(),
+            scope: img.scope,
+            base_screen_x,
+            base_screen_y,
             src_win_x,
             src_win_y,
             src_w,
@@ -746,6 +752,14 @@ impl ViewRegistry {
         let total_h = out_h.saturating_add(ruler_bottom);
         let ruler_margin = if ruler_right > 0 || ruler_bottom > 0 {
             Some([ruler_right, ruler_bottom])
+        } else {
+            None
+        };
+        let screen_origin = if img.scope == crate::types::ActionScope::Screen {
+            Some([
+                base_screen_x.saturating_add(src_win_x),
+                base_screen_y.saturating_add(src_win_y),
+            ])
         } else {
             None
         };
@@ -770,6 +784,8 @@ impl ViewRegistry {
             grid_step: None,
             ruler_step: None,
             ruler_margin,
+            scope: img.scope,
+            screen_origin,
         };
         self.pending_previews.push((info.clone(), png_bytes));
         Ok(info)
@@ -848,17 +864,27 @@ impl ViewRegistry {
         region: Option<Rect>,
     ) -> AppResult<Rect> {
         let view = self.get(view_id)?;
-        if let Some(hwnd) = expected_hwnd
-            && view.hwnd != hwnd
-        {
-            return Err(AppError::guardrail(
-                "view_hwnd_mismatch",
-                format!(
-                    "Preview view '{view_id}' belongs to hwnd {}, not {}",
-                    format_hwnd(view.hwnd),
-                    format_hwnd(hwnd)
-                ),
-            ));
+        if let Some(hwnd) = expected_hwnd {
+            if view.scope == crate::types::ActionScope::Screen {
+                if hwnd != 0 {
+                    return Err(AppError::guardrail(
+                        "view_hwnd_mismatch",
+                        format!(
+                            "Preview view '{view_id}' has scope='screen' and cannot be used with window hwnd {}",
+                            format_hwnd(hwnd)
+                        ),
+                    ));
+                }
+            } else if view.hwnd != hwnd {
+                return Err(AppError::guardrail(
+                    "view_hwnd_mismatch",
+                    format!(
+                        "Preview view '{view_id}' belongs to hwnd {}, not {}",
+                        format_hwnd(view.hwnd),
+                        format_hwnd(hwnd)
+                    ),
+                ));
+            }
         }
         if view.src_w == 0 || view.src_h == 0 || view.out_w == 0 || view.out_h == 0 {
             return Err(AppError::internal("Preview view has zero dimensions"));
@@ -941,6 +967,7 @@ pub fn img_crop(
         win_w: src.win_w,
         win_h: src.win_h,
         client_offset: src.client_offset,
+        scope: src.scope,
     };
     store.insert(params)
 }

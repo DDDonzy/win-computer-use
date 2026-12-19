@@ -324,6 +324,33 @@ impl CaptureSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionScope {
+    #[default]
+    Window,
+    Screen,
+}
+
+impl ActionScope {
+    pub fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "window" => Ok(Self::Window),
+            "screen" => Ok(Self::Screen),
+            other => Err(AppError::invalid_arg(format!(
+                "Invalid scope '{other}'; expected 'window' or 'screen'"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Screen => "screen",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureInfo {
     pub img_id: String,
@@ -336,6 +363,8 @@ pub struct CaptureInfo {
     pub dpi: u32,
     pub method: String,
     pub trusted_for_background: bool,
+    #[serde(default)]
+    pub scope: ActionScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +414,10 @@ pub struct PreviewInfo {
     pub ruler_step: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruler_margin: Option<[u32; 2]>,
+    #[serde(default)]
+    pub scope: ActionScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_origin: Option<[i32; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -654,6 +687,8 @@ mod tests {
             grid_step: None,
             ruler_step: None,
             ruler_margin: None,
+            scope: ActionScope::Window,
+            screen_origin: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("base64_png").is_none());

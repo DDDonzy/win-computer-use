@@ -258,6 +258,17 @@ impl<'a> ArgExtractor<'a> {
             .transpose()
     }
 
+    /// Required positional/keyword HWND slot that explicitly accepts `None` (or `0` / `"0x0"`)
+    /// when operating in `scope="screen"`.
+    pub fn req_nullable_hwnd(&mut self, name: &str) -> AppResult<Option<isize>> {
+        let v = self.req_raw(name, ParamType::Hwnd)?;
+        if v.is_none() {
+            return Ok(None);
+        }
+        let h = extract_hwnd(v, name).map_err(|e| self.with_sig(e))?;
+        Ok(if h == 0 { None } else { Some(h) })
+    }
+
     pub fn req_f64(&mut self, name: &str) -> AppResult<f64> {
         let v = self.req_raw(name, ParamType::F64)?;
         extract_f64(v, name).map_err(|e| self.with_sig(e))

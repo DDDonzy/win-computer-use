@@ -434,18 +434,19 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::Snap,
         name: "snap",
         group: "capture",
-        summary: "Capture a window at 1:1 resolution and export a compact preview (JPEG by default, lossless PNG if path ends with .png) in one call.",
+        summary: "Capture a window or full monitor (scope='screen') at 1:1 and export a preview.",
         params: &[
-            req(
+            opt(
                 "hwnd",
                 ParamType::Hwnd,
-                "Target window HWND (or window dict).",
+                DefaultValue::None,
+                "Target window HWND (or window dict). Required for scope='window'; optional for scope='screen' (selects the monitor hosting hwnd, or primary monitor if None).",
             ),
             opt(
                 "region",
                 ParamType::Rect,
                 DefaultValue::None,
-                "Optional ROI [x, y, w, h] within captured window.",
+                "Optional ROI [x, y, w, h] within captured window or monitor.",
             ),
             opt(
                 "max_dim",
@@ -483,16 +484,27 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::Bool(true),
                 "Attach outer bottom+right coordinate ruler strips outside the window content (True=on by default, False=off; exported width/height include ruler pixels and view=p maps back 1:1).",
             ),
+            opt(
+                "scope",
+                ParamType::Str,
+                DefaultValue::Str("window"),
+                "Capture scope: 'window' (default, single window) or 'screen' (entire monitor hosting hwnd, or primary monitor if hwnd=None).",
+            ),
         ],
-        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, popups?, summary?, method?, trusted_for_background?}",
+        returns: "{view_id, img_id, path, width, height, hwnd:'0x...', scope:'window'|'screen', screen_origin?:[x,y], src_rect:[x,y,w,h], scale_x, scale_y, grid_step?, ruler_step?, ruler_margin?, popups?, summary?, method?, trusted_for_background?}",
     },
     HostFnSpec {
         func: HostFunction::WinCapture,
         name: "win_capture",
         group: "capture",
-        summary: "Capture a 1:1 physical-pixel snapshot of a window into the in-memory image store.",
+        summary: "Capture a 1:1 physical snapshot of a window or full monitor (scope='screen') into memory.",
         params: &[
-            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            opt(
+                "hwnd",
+                ParamType::Hwnd,
+                DefaultValue::None,
+                "Target window HWND. Required for scope='window'; optional for scope='screen' (selects monitor hosting hwnd, or primary monitor if None).",
+            ),
             opt(
                 "region",
                 ParamType::Rect,
@@ -503,7 +515,7 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 "client_only",
                 ParamType::Bool,
                 DefaultValue::Bool(false),
-                "Restrict capture to window client area.",
+                "Restrict capture to window client area (scope='window' only).",
             ),
             opt(
                 "method",
@@ -511,8 +523,14 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::Str("auto"),
                 "Capture method: 'auto', 'print_window', 'wgc', 'window_bitblt', 'bitblt', or 'screen_bitblt'.",
             ),
+            opt(
+                "scope",
+                ParamType::Str,
+                DefaultValue::Str("window"),
+                "Capture scope: 'window' (default) or 'screen' (full monitor).",
+            ),
         ],
-        returns: "{img_id, width, height, hwnd, hwnd_hex, rect:{x,y,w,h}, client_offset:[x,y], dpi, method, trusted_for_background}",
+        returns: "{img_id, width, height, hwnd, hwnd_hex, scope:'window'|'screen', rect:{x,y,w,h}, client_offset:[x,y], dpi, method, trusted_for_background}",
     },
     HostFnSpec {
         func: HostFunction::ImgSave,
@@ -979,18 +997,22 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::WinClick,
         name: "win_click",
         group: "input",
-        summary: "Click at window-local physical (or preview view) coordinates via Tier 2 background or Tier 3 foreground.",
+        summary: "Click at window-local (scope='window') or global screen (scope='screen') coordinates.",
         params: &[
-            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req(
+                "hwnd",
+                ParamType::Hwnd,
+                "Target window HWND (or None when scope='screen').",
+            ),
             req(
                 "x",
                 ParamType::F64,
-                "Window-local X (or preview X when view is supplied).",
+                "Window-local X (or global screen X when hwnd=None & scope='screen', or preview X when view is supplied).",
             ),
             req(
                 "y",
                 ParamType::F64,
-                "Window-local Y (or preview Y when view is supplied).",
+                "Window-local Y (or global screen Y when hwnd=None & scope='screen', or preview Y when view is supplied).",
             ),
             opt(
                 "button",
@@ -1040,6 +1062,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Optional held modifier keys during click as string or list (e.g. 'ctrl', 'ctrl+shift', ['ctrl', 'shift']); auto-escalates in mode='auto'.",
             ),
+            opt(
+                "scope",
+                ParamType::Str,
+                DefaultValue::Str("window"),
+                "Coordinate/action scope: 'window' (default, bounded to target window) or 'screen' (global screen coords, screen view, or unclamped extrapolation outside window).",
+            ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms?, x?, y?, detail?, verified?, changed_pixels?, popups?}",
     },
@@ -1047,9 +1075,13 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::ClickText,
         name: "click_text",
         group: "input",
-        summary: "Locate a text phrase via offline OCR and click its window-local physical center in one step.",
+        summary: "Locate text via offline OCR and click its center (window or full screen).",
         params: &[
-            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req(
+                "hwnd",
+                ParamType::Hwnd,
+                "Target window HWND (or None when scope='screen').",
+            ),
             req(
                 "text",
                 ParamType::Str,
@@ -1121,6 +1153,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Optional preview dict/view_id to interpret region in preview coords.",
             ),
+            opt(
+                "scope",
+                ParamType::Str,
+                DefaultValue::Str("window"),
+                "Search/click scope: 'window' (default) or 'screen' (full monitor).",
+            ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, x, y, matched_text, matched_bbox, popups?, ...}",
     },
@@ -1128,18 +1166,22 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::WinMouse,
         name: "win_mouse",
         group: "input",
-        summary: "Turn-scoped mouse move/hover, button down, or button up (all held buttons/modifiers auto-release at end of computer_exec).",
+        summary: "Turn-scoped mouse move/down/up with auto-release (scope='screen' for out-of-window/cross-window drags).",
         params: &[
-            req("hwnd", ParamType::Hwnd, "Target window HWND."),
+            req(
+                "hwnd",
+                ParamType::Hwnd,
+                "Target window HWND (or None when scope='screen').",
+            ),
             req(
                 "x",
                 ParamType::F64,
-                "Window-local X (or preview X when view is supplied).",
+                "Window-local X (or global screen X when hwnd=None & scope='screen', or preview X when view is supplied).",
             ),
             req(
                 "y",
                 ParamType::F64,
-                "Window-local Y (or preview Y when view is supplied).",
+                "Window-local Y (or global screen Y when hwnd=None & scope='screen', or preview Y when view is supplied).",
             ),
             opt(
                 "action",
@@ -1183,6 +1225,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::U64(0),
                 "Optional post-action settle delay in ms.",
             ),
+            opt(
+                "scope",
+                ParamType::Str,
+                DefaultValue::Str("window"),
+                "Coordinate/action scope: 'window' (default) or 'screen' (allows out-of-window extrapolation, cross-window drags without breaking capture, and global screen coordinates).",
+            ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms?, x?, y?, detail?}",
     },
@@ -1190,13 +1238,33 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::WinDrag,
         name: "win_drag",
         group: "input",
-        summary: "Drag from (x1, y1) to (x2, y2) with interpolated mouse move steps and automatic input release.",
+        summary: "Interpolated drag from (x1, y1) to (x2, y2) with auto-release (scope='screen' allows leaving window).",
         params: &[
-            req("hwnd", ParamType::Hwnd, "Target window HWND."),
-            req("x1", ParamType::F64, "Start X (window-local or preview X)."),
-            req("y1", ParamType::F64, "Start Y (window-local or preview Y)."),
-            req("x2", ParamType::F64, "End X (window-local or preview X)."),
-            req("y2", ParamType::F64, "End Y (window-local or preview Y)."),
+            req(
+                "hwnd",
+                ParamType::Hwnd,
+                "Target window HWND (or None when scope='screen').",
+            ),
+            req(
+                "x1",
+                ParamType::F64,
+                "Start X (window-local, screen X, or preview X).",
+            ),
+            req(
+                "y1",
+                ParamType::F64,
+                "Start Y (window-local, screen Y, or preview Y).",
+            ),
+            req(
+                "x2",
+                ParamType::F64,
+                "End X (window-local, screen X, or preview X).",
+            ),
+            req(
+                "y2",
+                ParamType::F64,
+                "End Y (window-local, screen Y, or preview Y).",
+            ),
             opt(
                 "button",
                 ParamType::Str,
@@ -1251,6 +1319,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 DefaultValue::None,
                 "Optional held modifier keys during drag as string or list (e.g. 'alt', 'ctrl+shift', ['ctrl', 'shift']).",
             ),
+            opt(
+                "scope",
+                ParamType::Str,
+                DefaultValue::Str("window"),
+                "Coordinate/action scope: 'window' (default) or 'screen' (allows dragging outside window bounds via unclamped view extrapolation or global screen coords).",
+            ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?, verified?, changed_pixels?}",
     },
@@ -1258,11 +1332,23 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
         func: HostFunction::WinScroll,
         name: "win_scroll",
         group: "input",
-        summary: "Send vertical and/or horizontal mouse wheel events at (x, y).",
+        summary: "Send vertical/horizontal mouse wheel events at (x, y) in window or screen scope.",
         params: &[
-            req("hwnd", ParamType::Hwnd, "Target window HWND."),
-            req("x", ParamType::F64, "Target X (window-local or preview X)."),
-            req("y", ParamType::F64, "Target Y (window-local or preview Y)."),
+            req(
+                "hwnd",
+                ParamType::Hwnd,
+                "Target window HWND (or None when scope='screen').",
+            ),
+            req(
+                "x",
+                ParamType::F64,
+                "Target X (window-local, screen X, or preview X).",
+            ),
+            req(
+                "y",
+                ParamType::F64,
+                "Target Y (window-local, screen Y, or preview Y).",
+            ),
             opt(
                 "delta_y",
                 ParamType::I32,
@@ -1298,6 +1384,12 @@ pub static HOST_FUNCTIONS: &[HostFnSpec] = &[
                 ParamType::U64,
                 DefaultValue::U64(0),
                 "Optional post-action settle delay in ms (cancellable).",
+            ),
+            opt(
+                "scope",
+                ParamType::Str,
+                DefaultValue::Str("window"),
+                "Coordinate/action scope: 'window' (default) or 'screen' (global screen coords or screen view).",
             ),
         ],
         returns: "{ok, tier, method, hwnd, hwnd_hex, takeover_used, takeover_ms, x?, y?, detail?}",

@@ -470,23 +470,12 @@ fn foreground_still_belongs_to(target: HWND, target_pid: u32) -> bool {
     target_pid != 0 && window_pid(curr.0 as isize) == target_pid
 }
 
-/// Classifies window classes whose native Win32 background messages (`PostMessageW`)
-/// are reliably ignored or require real foreground focus + `SendInput` (custom OpenGL/Vulkan/DirectX
-/// event loops such as Blender GHOST, Unreal, Unity, SDL, GLFW, Godot).
-pub fn window_class_prefers_foreground(class_name: &str) -> bool {
-    let lower = class_name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "ghost_windowclass" | "unrealwindow" | "unitywndclass" | "sdl_app" | "godot_engine"
-    ) || lower.starts_with("glfw")
-}
-
 /// Session-scoped per-HWND input routing and sticky foreground memory.
 ///
 /// Tracks:
-/// - `foreground_hwnds`: windows remembered as needing Tier 3 foreground input when `mode="auto"`
-///   (either matched by `window_class_prefers_foreground` or learned dynamically after a
-///   `verify_region` Tier 2 -> Tier 3 auto-fallback succeeded).
+/// - `foreground_hwnds`: windows learned dynamically during the session as needing Tier 3
+///   foreground input when `mode="auto"` (after a `verify_region` Tier 2 -> Tier 3 auto-fallback
+///   succeeded). No hardcoded application or window-class allowlists/blocklists are used.
 /// - `sticky_focus_hwnds`: windows that should keep foreground focus across consecutive
 ///   `computer_exec` turns instead of restoring `prev_fg` on normal turn exit (preventing
 ///   dropdown menus, active text boxes, and modal viewport tools from being closed between turns).
@@ -532,8 +521,8 @@ impl SessionInputPrefs {
         });
     }
 
-    /// Resolves `mode="auto"` for `hwnd` using cached session memory or known custom-UI class
-    /// heuristics. Returns `(effective_mode, adaptive_escalated)`.
+    /// Resolves `mode="auto"` for `hwnd` using dynamically learned session memory.
+    /// Returns `(effective_mode, adaptive_escalated)`.
     /// Never escalates when `no_foreground` is active.
     pub fn resolve_auto_mode(&mut self, hwnd: isize, no_foreground: bool) -> (InputMode, bool) {
         if no_foreground || hwnd == 0 {
@@ -545,16 +534,14 @@ impl SessionInputPrefs {
             self.sticky_focus_hwnds.remove(&hwnd);
             return (InputMode::Auto, false);
         }
-        let class_name = get_class_name_string(hwnd_from_isize(hwnd));
-        self.resolve_auto_mode_with_meta(hwnd, pid, &class_name, no_foreground)
+        self.resolve_auto_mode_with_pid(hwnd, pid, no_foreground)
     }
 
-    /// Pure/testable core of `resolve_auto_mode` taking explicit `(pid, class_name)`.
-    pub fn resolve_auto_mode_with_meta(
+    /// Pure/testable core of `resolve_auto_mode` taking explicit `pid`.
+    pub fn resolve_auto_mode_with_pid(
         &mut self,
         hwnd: isize,
         pid: u32,
-        class_name: &str,
         no_foreground: bool,
     ) -> (InputMode, bool) {
         if no_foreground || hwnd == 0 || pid == 0 {
@@ -568,11 +555,6 @@ impl SessionInputPrefs {
             // HWND was recycled by a different process; drop stale entry.
             self.foreground_hwnds.remove(&hwnd);
             self.sticky_focus_hwnds.remove(&hwnd);
-        }
-        if window_class_prefers_foreground(class_name) {
-            self.foreground_hwnds.insert(hwnd, pid);
-            self.sticky_focus_hwnds.insert(hwnd, pid);
-            return (InputMode::Foreground, true);
         }
         (InputMode::Auto, false)
     }
@@ -739,6 +721,37 @@ impl TakeoverGuard {
             ime_modified,
             switched_to_takeover,
             keep_focus_on_finish: false,
+            started,
+            finished: false,
+            _mutex: Some(mutex),
+        })
+    }
+
+    /// Enters a screen-scoped Tier 3 guard that serializes via `Tier3ProcessMutex` and updates
+    /// the visual overlay without forcing foreground focus onto any specific HWND.
+    pub(crate) fn enter_screen_with_context(
+        deadline: Option<Instant>,
+        cancel: Option<&CancelToken>,
+    ) -> AppResult<Self> {
+        ensure_not_stopped_with_cancel(deadline, cancel)?;
+        let started = Instant::now();
+        let mutex = Tier3ProcessMutex::acquire(deadline, cancel)?;
+        let switched_to_takeover = if crate::platform::overlay::is_active_task() {
+            crate::platform::overlay::set_overlay_state(
+                crate::platform::overlay::OverlayVisualState::ForegroundTakeover,
+            );
+            true
+        } else {
+            false
+        };
+        Ok(Self {
+            target: HWND::default(),
+            target_pid: 0,
+            prev_fg: HWND::default(),
+            prev_ime: None,
+            ime_modified: false,
+            switched_to_takeover,
+            keep_focus_on_finish: true,
             started,
             finished: false,
             _mutex: Some(mutex),
@@ -977,41 +990,58 @@ impl TurnInputLease {
         let new_pid = window_pid(target.0 as isize);
 
         if let Some(ref mut lease) = self.active_focus {
-            // Detect whether the user manually switched foreground away from our leased app.
-            if !foreground_still_belongs_to(lease.guard.target, lease.guard.target_pid) {
-                let ended = self.active_focus.take().unwrap();
-                cleanup_sink.extend(ended.guard.finish());
-                return Err(AppError::guardrail(
-                    "foreground_lost",
-                    format!(
-                        "Foreground focus was switched away from leased window {}; lease ended so user focus is not stolen",
-                        format_hwnd(target.0 as isize)
-                    ),
-                ));
-            }
-
-            let same_app = lease.guard.target == target
-                || (lease.guard.target_pid != 0 && lease.guard.target_pid == new_pid);
-            if same_app {
-                if lease.guard.target != target && !is_non_activating_popup_window(target) {
-                    // Switching to a sibling dialog of the same app while keeping prev_fg & mutex.
-                    // Never force-activate transient popup menus (would collapse menus or leak SysShadow).
-                    let _ = attach_and_focus_window(target);
-                }
-                if force_ime_off && !lease.guard.ime_modified && get_ime_open(target) != Some(false)
-                {
-                    let _ = set_ime_open(target, false);
-                }
-                if self.keep_focus_on_normal_exit {
-                    lease.guard.set_keep_focus(true);
-                }
+            // While a Tier 3 mouse button is held down (e.g., cross-window drag from floating
+            // window A onto main window B), NEVER switch foreground focus or drop the lease —
+            // doing so sends WM_ACTIVATE/WM_CAPTURECHANGED and breaks active OS drags.
+            if self.held_inputs.has_held_mouse() {
                 lease.last_used = Instant::now();
                 return Ok(false);
             }
 
-            // Switching to a different application: cleanly release old lease first.
-            let ended = self.active_focus.take().unwrap();
-            cleanup_sink.extend(ended.guard.finish());
+            // Screen-only leases are not bound to a specific window; cleanly replace when a
+            // subsequent action targets a specific window.
+            if lease.guard.target.is_invalid() {
+                let ended = self.active_focus.take().unwrap();
+                cleanup_sink.extend(ended.guard.finish());
+            } else {
+                // Detect whether the user manually switched foreground away from our leased app.
+                if !foreground_still_belongs_to(lease.guard.target, lease.guard.target_pid) {
+                    let ended = self.active_focus.take().unwrap();
+                    cleanup_sink.extend(ended.guard.finish());
+                    return Err(AppError::guardrail(
+                        "foreground_lost",
+                        format!(
+                            "Foreground focus was switched away from leased window {}; lease ended so user focus is not stolen",
+                            format_hwnd(target.0 as isize)
+                        ),
+                    ));
+                }
+
+                let same_app = lease.guard.target == target
+                    || (lease.guard.target_pid != 0 && lease.guard.target_pid == new_pid);
+                if same_app {
+                    if lease.guard.target != target && !is_non_activating_popup_window(target) {
+                        // Switching to a sibling dialog of the same app while keeping prev_fg & mutex.
+                        // Never force-activate transient popup menus (would collapse menus or leak SysShadow).
+                        let _ = attach_and_focus_window(target);
+                    }
+                    if force_ime_off
+                        && !lease.guard.ime_modified
+                        && get_ime_open(target) != Some(false)
+                    {
+                        let _ = set_ime_open(target, false);
+                    }
+                    if self.keep_focus_on_normal_exit {
+                        lease.guard.set_keep_focus(true);
+                    }
+                    lease.last_used = Instant::now();
+                    return Ok(false);
+                }
+
+                // Switching to a different application: cleanly release old lease first.
+                let ended = self.active_focus.take().unwrap();
+                cleanup_sink.extend(ended.guard.finish());
+            }
         }
 
         let mut guard = TakeoverGuard::enter_with_context(target, force_ime_off, deadline, cancel)?;
@@ -1022,6 +1052,30 @@ impl TurnInputLease {
             last_used: Instant::now(),
         });
         Ok(switched)
+    }
+
+    /// Acquires or extends a screen-scoped Tier 3 mutex + overlay lease without stealing focus
+    /// or interrupting an active drag.
+    pub(crate) fn acquire_or_extend_screen(
+        &mut self,
+        deadline: Option<Instant>,
+        cancel: Option<&CancelToken>,
+        cleanup_sink: &mut Vec<String>,
+    ) -> AppResult<()> {
+        ensure_not_stopped_with_cancel(deadline, cancel)?;
+        self.release_focus_if_idle(cleanup_sink);
+        if let Some(ref mut lease) = self.active_focus {
+            // Keep focus as-is after global screen clicks/drags instead of yanking back to prev_fg.
+            lease.guard.set_keep_focus(true);
+            lease.last_used = Instant::now();
+            return Ok(());
+        }
+        let guard = TakeoverGuard::enter_screen_with_context(deadline, cancel)?;
+        self.active_focus = Some(ActiveFocusLease {
+            guard,
+            last_used: Instant::now(),
+        });
+        Ok(())
     }
 
     fn send_cancel_escape_before_release(&self) {
@@ -1127,6 +1181,25 @@ impl ForegroundSession {
             })
         } else {
             let guard = TakeoverGuard::enter_with_context(target, force_ime_off, deadline, cancel)?;
+            Ok(Self::Standalone(guard))
+        }
+    }
+
+    pub(crate) fn enter_screen(
+        deadline: Option<Instant>,
+        cancel: Option<&CancelToken>,
+        lease: Option<&mut TurnInputLease>,
+        cleanup_sink: &mut Vec<String>,
+    ) -> AppResult<Self> {
+        if let Some(turn_lease) = lease {
+            let started = Instant::now();
+            turn_lease.acquire_or_extend_screen(deadline, cancel, cleanup_sink)?;
+            Ok(Self::Leased {
+                started,
+                switched_foreground: false,
+            })
+        } else {
+            let guard = TakeoverGuard::enter_screen_with_context(deadline, cancel)?;
             Ok(Self::Standalone(guard))
         }
     }
@@ -1308,49 +1381,43 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_foreground_classifier_and_session_prefs_lifecycle() {
-        assert!(window_class_prefers_foreground("GHOST_WindowClass"));
-        assert!(window_class_prefers_foreground("UnrealWindow"));
-        assert!(window_class_prefers_foreground("UnityWndClass"));
-        assert!(window_class_prefers_foreground("SDL_app"));
-        assert!(window_class_prefers_foreground("GLFW30"));
-        assert!(window_class_prefers_foreground("Godot_Engine"));
-        assert!(!window_class_prefers_foreground("Notepad"));
-        assert!(!window_class_prefers_foreground("Chrome_WidgetWin_1"));
-        assert!(!window_class_prefers_foreground("Qt5QWindowIcon"));
-
+    fn adaptive_foreground_session_prefs_lifecycle_without_class_allowlist() {
         let mut prefs = SessionInputPrefs::new();
-        // Standard window stays Auto.
+        // Every window starts in Auto (no hardcoded app/class allowlists).
         assert_eq!(
-            prefs.resolve_auto_mode_with_meta(0x100, 10, "Notepad", false),
+            prefs.resolve_auto_mode_with_pid(0x100, 10, false),
+            (InputMode::Auto, false)
+        );
+        assert_eq!(
+            prefs.resolve_auto_mode_with_pid(0x200, 20, false),
             (InputMode::Auto, false)
         );
         assert!(!prefs.should_keep_focus_with_pid(0x100, 10));
 
-        // Known GPU/custom-drawn window auto-escalates to Foreground + sticky focus...
+        // Dynamic verify_region fallback teaches any window generically and enables sticky focus.
+        prefs.record_foreground_fallback_with_pid(0x200, 20);
         assert_eq!(
-            prefs.resolve_auto_mode_with_meta(0x200, 20, "GHOST_WindowClass", false),
+            prefs.resolve_auto_mode_with_pid(0x200, 20, false),
             (InputMode::Foreground, true)
         );
         assert!(prefs.should_keep_focus_with_pid(0x200, 20));
-        // ...and sibling dialogs of the same PID inherit sticky focus.
+        // Sibling windows of the same PID inherit sticky focus.
         assert!(prefs.should_keep_focus_with_pid(0x201, 20));
 
         // --no-foreground suppresses auto-escalation completely.
         assert_eq!(
-            prefs.resolve_auto_mode_with_meta(0x200, 20, "GHOST_WindowClass", true),
+            prefs.resolve_auto_mode_with_pid(0x200, 20, true),
             (InputMode::Auto, false)
         );
 
-        // Dynamic verify_region fallback teaches arbitrary window classes.
+        // Recycled HWND with a new PID invalidates stale cache entry.
         prefs.record_foreground_fallback_with_pid(0x300, 30);
         assert_eq!(
-            prefs.resolve_auto_mode_with_meta(0x300, 30, "CustomViewportClass", false),
+            prefs.resolve_auto_mode_with_pid(0x300, 30, false),
             (InputMode::Foreground, true)
         );
-        // Recycled HWND with a new PID invalidates stale cache entry.
         assert_eq!(
-            prefs.resolve_auto_mode_with_meta(0x300, 99, "Notepad", false),
+            prefs.resolve_auto_mode_with_pid(0x300, 99, false),
             (InputMode::Auto, false)
         );
         assert!(!prefs.should_keep_focus_with_pid(0x300, 99));

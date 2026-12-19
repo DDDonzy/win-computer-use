@@ -1458,7 +1458,7 @@ fn contextual_error_hint(err: &ExecError, exec_state: &ExecutionState) -> Option
     }
     if msg.contains("[out_of_bounds]") {
         return Some(
-            "Coordinates fell outside the preview dimensions or live window bounds. Check preview['width']/preview['height'] and re-capture if the window moved or resized."
+            "Coordinates fell outside the preview dimensions or live window bounds. Check preview['width']/preview['height'], re-capture if the window moved/resized, or pass scope='screen' to intentionally move/drag/click outside the window."
                 .to_string(),
         );
     }

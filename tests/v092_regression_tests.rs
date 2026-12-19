@@ -46,6 +46,7 @@ fn make_solid_image(w: u32, h: u32, rgba_px: [u8; 4]) -> NewImageParams {
         win_w: w,
         win_h: h,
         client_offset: [0, 0],
+        ..Default::default()
     }
 }
 

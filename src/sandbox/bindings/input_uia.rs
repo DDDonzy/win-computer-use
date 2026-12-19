@@ -7,12 +7,14 @@ use crate::platform::{
 };
 use crate::sandbox::args::{ArgExtractor, TargetHandle};
 use crate::sandbox::bindings::{
-    EscGuard, capture_vision::find_text_on_target, resolve_point_with_view,
+    EscGuard, ResolvedInputPoint,
+    capture_vision::{find_text_on_screen, find_text_on_target},
+    query_live_window_geometry, resolve_input_point_with_scope,
     system::sleep_bounded_checking_esc,
 };
 use crate::sandbox::bridge::{SharedStdoutBuffer, serialize_to_json};
 use crate::sandbox::registry::HostFunction;
-use crate::types::{ActionResult, CancelToken, ExecutionState, Rect, Telemetry};
+use crate::types::{ActionResult, ActionScope, CancelToken, ExecutionState, Rect, Telemetry};
 use crate::vision::{
     self,
     ops::resolve_region,
@@ -346,7 +348,7 @@ pub(crate) fn dispatch(
             serialize_to_json(&res)
         }
         HostFunction::WinClick => {
-            let hwnd = ext.req_hwnd("hwnd")?;
+            let hwnd_opt = ext.req_nullable_hwnd("hwnd")?;
             let x_f = ext.req_f64("x")?;
             let y_f = ext.req_f64("y")?;
             let button = ext.default_str("button")?;
@@ -357,15 +359,18 @@ pub(crate) fn dispatch(
             let verify_region = ext.opt_rect("verify_region")?;
             let wait_ms = ext.default_u64("wait_ms")?;
             let modifiers = ext.opt_str_or_str_list("modifiers")?;
+            let scope_raw = ext.default_str("scope")?;
             ext.finish()?;
 
+            let scope = ActionScope::parse(&scope_raw)?;
             let parsed_mode = input::parse_input_mode(&mode)?;
             let has_modifiers = match modifiers.as_deref() {
                 Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
                 None => false,
             };
             if no_foreground
-                && (parsed_mode == InputMode::Foreground
+                && (scope == ActionScope::Screen
+                    || parsed_mode == InputMode::Foreground
                     || (parsed_mode == InputMode::Auto && has_modifiers))
             {
                 return Err(AppError::guardrail(
@@ -373,68 +378,49 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
-            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
-                parsed_mode,
-                hwnd,
-                no_foreground,
-                input_prefs,
-                turn_lease,
-            );
-            let [px, py] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, effective_mode)?;
-            let phys_verify =
-                resolve_verify_region_with_view(views, view.as_deref(), hwnd, verify_region)?;
-            let baseline = capture_verify_baseline(
-                hwnd,
-                phys_verify,
-                allow_screen_fallback,
-                deadline,
-                cancel,
+            let (effective_mode, effective_mode_str, adaptive_fg) = if let Some(h) =
+                hwnd_opt.filter(|_| scope == ActionScope::Window)
+            {
+                resolve_effective_input_mode(parsed_mode, h, no_foreground, input_prefs, turn_lease)
+            } else {
+                (InputMode::Foreground, "foreground", false)
+            };
+            let resolved = resolve_input_point_with_scope(
+                views,
+                view.as_deref(),
+                hwnd_opt,
+                x_f,
+                y_f,
+                effective_mode,
+                scope,
+                "win_click",
             )?;
-            let before_popups = list_popups_for_window(hwnd);
-            esc_guard.check_not_aborted()?;
-            mark_effects_possible(exec_state);
-            let mut res = clear_sticky_if_foreground_lost(
-                input::win_click_with_context(
-                    hwnd,
-                    px,
-                    py,
-                    &button,
-                    clicks,
-                    effective_mode_str,
-                    modifiers.as_deref(),
-                    expected_title.as_deref(),
-                    Some(deadline),
-                    Some(cancel),
-                    Some(turn_lease),
-                    &mut exec_state.cleanup_errors,
-                ),
-                hwnd,
-                input_prefs,
-            )?;
-            tag_adaptive_fg(&mut res, adaptive_fg);
-            record_action_telemetry(telemetry, exec_state, &res);
-
-            if let Some(ref base) = baseline {
-                let (mut verified, mut changed_px) = poll_verify_change(
-                    hwnd,
-                    base,
-                    allow_screen_fallback,
-                    deadline,
-                    timeout_ms,
-                    cancel,
-                    esc_guard.esc_seq_at_start,
-                )?;
-                if !verified && parsed_mode == InputMode::Auto && res.tier == 2 && !no_foreground {
+            match resolved {
+                ResolvedInputPoint::WindowLocal { hwnd, x: px, y: py } => {
+                    let phys_verify = resolve_verify_region_with_view(
+                        views,
+                        view.as_deref(),
+                        hwnd,
+                        verify_region,
+                    )?;
+                    let baseline = capture_verify_baseline(
+                        hwnd,
+                        phys_verify,
+                        allow_screen_fallback,
+                        deadline,
+                        cancel,
+                    )?;
+                    let before_popups = list_popups_for_window(hwnd);
                     esc_guard.check_not_aborted()?;
-                    res = clear_sticky_if_foreground_lost(
+                    mark_effects_possible(exec_state);
+                    let mut res = clear_sticky_if_foreground_lost(
                         input::win_click_with_context(
                             hwnd,
                             px,
                             py,
                             &button,
                             clicks,
-                            "foreground",
+                            effective_mode_str,
                             modifiers.as_deref(),
                             expected_title.as_deref(),
                             Some(deadline),
@@ -445,38 +431,181 @@ pub(crate) fn dispatch(
                         hwnd,
                         input_prefs,
                     )?;
+                    tag_adaptive_fg(&mut res, adaptive_fg);
                     record_action_telemetry(telemetry, exec_state, &res);
-                    let (fg_verified, fg_changed) = poll_verify_change(
-                        hwnd,
-                        base,
-                        allow_screen_fallback,
+
+                    if let Some(ref base) = baseline {
+                        let (mut verified, mut changed_px) = poll_verify_change(
+                            hwnd,
+                            base,
+                            allow_screen_fallback,
+                            deadline,
+                            timeout_ms,
+                            cancel,
+                            esc_guard.esc_seq_at_start,
+                        )?;
+                        if !verified
+                            && parsed_mode == InputMode::Auto
+                            && res.tier == 2
+                            && !no_foreground
+                        {
+                            esc_guard.check_not_aborted()?;
+                            res = clear_sticky_if_foreground_lost(
+                                input::win_click_with_context(
+                                    hwnd,
+                                    px,
+                                    py,
+                                    &button,
+                                    clicks,
+                                    "foreground",
+                                    modifiers.as_deref(),
+                                    expected_title.as_deref(),
+                                    Some(deadline),
+                                    Some(cancel),
+                                    Some(turn_lease),
+                                    &mut exec_state.cleanup_errors,
+                                ),
+                                hwnd,
+                                input_prefs,
+                            )?;
+                            record_action_telemetry(telemetry, exec_state, &res);
+                            let (fg_verified, fg_changed) = poll_verify_change(
+                                hwnd,
+                                base,
+                                allow_screen_fallback,
+                                deadline,
+                                timeout_ms,
+                                cancel,
+                                esc_guard.esc_seq_at_start,
+                            )?;
+                            verified = fg_verified;
+                            changed_px = fg_changed;
+                            if fg_verified {
+                                input_prefs.record_foreground_fallback(hwnd);
+                                turn_lease.set_keep_focus(true);
+                            }
+                        }
+                        res.verified = Some(verified);
+                        res.changed_pixels = Some(changed_px);
+                    }
+                    wait_post_action(
+                        wait_ms,
                         deadline,
                         timeout_ms,
                         cancel,
                         esc_guard.esc_seq_at_start,
                     )?;
-                    verified = fg_verified;
-                    changed_px = fg_changed;
-                    if fg_verified {
-                        input_prefs.record_foreground_fallback(hwnd);
-                        turn_lease.set_keep_focus(true);
-                    }
+                    res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
+                    serialize_to_json(&res)
                 }
-                res.verified = Some(verified);
-                res.changed_pixels = Some(changed_px);
+                ResolvedInputPoint::Screen {
+                    x: sx,
+                    y: sy,
+                    anchor_hwnd,
+                    inside_anchor,
+                } => {
+                    if no_foreground {
+                        return Err(AppError::guardrail(
+                            "foreground_disabled",
+                            "Foreground takeover mode is disabled because --no-foreground is active",
+                        ));
+                    }
+                    if let (Some(hwnd), true) = (anchor_hwnd, inside_anchor) {
+                        input_prefs.record_explicit_foreground(hwnd);
+                        turn_lease.set_keep_focus(input_prefs.should_keep_focus(hwnd));
+                        let live = query_live_window_geometry(hwnd);
+                        let px = sx.saturating_sub(live.rect.x);
+                        let py = sy.saturating_sub(live.rect.y);
+                        let phys_verify = resolve_verify_region_with_view(
+                            views,
+                            view.as_deref(),
+                            hwnd,
+                            verify_region,
+                        )?;
+                        let baseline = capture_verify_baseline(
+                            hwnd,
+                            phys_verify,
+                            allow_screen_fallback,
+                            deadline,
+                            cancel,
+                        )?;
+                        let before_popups = list_popups_for_window(hwnd);
+                        esc_guard.check_not_aborted()?;
+                        mark_effects_possible(exec_state);
+                        let mut res = clear_sticky_if_foreground_lost(
+                            input::win_click_with_context(
+                                hwnd,
+                                px,
+                                py,
+                                &button,
+                                clicks,
+                                "foreground",
+                                modifiers.as_deref(),
+                                expected_title.as_deref(),
+                                Some(deadline),
+                                Some(cancel),
+                                Some(turn_lease),
+                                &mut exec_state.cleanup_errors,
+                            ),
+                            hwnd,
+                            input_prefs,
+                        )?;
+                        record_action_telemetry(telemetry, exec_state, &res);
+                        if let Some(ref base) = baseline {
+                            let (verified, changed_px) = poll_verify_change(
+                                hwnd,
+                                base,
+                                allow_screen_fallback,
+                                deadline,
+                                timeout_ms,
+                                cancel,
+                                esc_guard.esc_seq_at_start,
+                            )?;
+                            res.verified = Some(verified);
+                            res.changed_pixels = Some(changed_px);
+                        }
+                        wait_post_action(
+                            wait_ms,
+                            deadline,
+                            timeout_ms,
+                            cancel,
+                            esc_guard.esc_seq_at_start,
+                        )?;
+                        res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
+                        return serialize_to_json(&res);
+                    }
+                    if verify_region.is_some() {
+                        return Err(AppError::invalid_arg(
+                            "win_click(verify_region=...) requires a target window inside bounds",
+                        ));
+                    }
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let res = input::screen_click_with_context(
+                        sx,
+                        sy,
+                        &button,
+                        clicks,
+                        modifiers.as_deref(),
+                        Some(deadline),
+                        Some(cancel),
+                        Some(turn_lease),
+                        &mut exec_state.cleanup_errors,
+                    )?;
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    serialize_to_json(&res)
+                }
             }
-            wait_post_action(
-                wait_ms,
-                deadline,
-                timeout_ms,
-                cancel,
-                esc_guard.esc_seq_at_start,
-            )?;
-            res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
-            serialize_to_json(&res)
         }
         HostFunction::ClickText => {
-            let hwnd = ext.req_hwnd("hwnd")?;
+            let hwnd_opt = ext.req_nullable_hwnd("hwnd")?;
             let text = ext.req_str("text")?;
             let region = ext.opt_rect("region")?;
             let button = ext.default_str("button")?;
@@ -489,15 +618,27 @@ pub(crate) fn dispatch(
             let wait_timeout_ms = ext.default_u64("timeout_ms")?;
             let wait_ms = ext.default_u64("wait_ms")?;
             let view = ext.opt_view_id("view")?;
+            let scope_raw = ext.default_str("scope")?;
             ext.finish()?;
 
+            let parsed_scope = ActionScope::parse(&scope_raw)?;
+            let effective_scope = if parsed_scope == ActionScope::Window
+                && hwnd_opt.is_none()
+                && let Some(ref vid) = view
+                && views.get(vid).is_ok_and(|v| v.scope == ActionScope::Screen)
+            {
+                ActionScope::Screen
+            } else {
+                parsed_scope
+            };
             let parsed_mode = input::parse_input_mode(&mode)?;
             let has_modifiers = match modifiers.as_deref() {
                 Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
                 None => false,
             };
             if no_foreground
-                && (parsed_mode == InputMode::Foreground
+                && (effective_scope == ActionScope::Screen
+                    || parsed_mode == InputMode::Foreground
                     || (parsed_mode == InputMode::Auto && has_modifiers))
             {
                 return Err(AppError::guardrail(
@@ -505,82 +646,149 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
-            let found = find_text_on_target(
-                TargetHandle::Hwnd(hwnd),
-                &text,
-                region,
-                lang.as_deref(),
-                exact,
-                wait_timeout_ms,
-                100,
-                view.as_deref(),
-                allow_screen_fallback,
-                deadline,
-                timeout_ms,
-                cancel,
-                esc_guard,
-                images,
-                views,
-            )?;
-            let Some(chosen) = found.matches.get(index) else {
-                let reason = if found.timed_out {
-                    format!(
-                        "click_text timed out after {wait_timeout_ms}ms waiting for '{text}' (found {} matches)",
-                        found.matches.len()
-                    )
-                } else {
-                    format!(
-                        "click_text could not find match index {index} for '{text}' (found {} matches)",
-                        found.matches.len()
-                    )
-                };
-                return Err(AppError::not_found(reason));
-            };
-            let [px, py] = chosen.center;
-            let before_popups = list_popups_for_window(hwnd);
-            let (_, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
-                parsed_mode,
-                hwnd,
-                no_foreground,
-                input_prefs,
-                turn_lease,
-            );
-            esc_guard.check_not_aborted()?;
-            mark_effects_possible(exec_state);
-            let mut res = clear_sticky_if_foreground_lost(
-                input::win_click_with_context(
-                    hwnd,
-                    px,
-                    py,
-                    &button,
-                    clicks,
-                    effective_mode_str,
-                    modifiers.as_deref(),
-                    None,
-                    Some(deadline),
-                    Some(cancel),
-                    Some(turn_lease),
-                    &mut exec_state.cleanup_errors,
-                ),
-                hwnd,
-                input_prefs,
-            )?;
-            tag_adaptive_fg(&mut res, adaptive_fg);
-            record_action_telemetry(telemetry, exec_state, &res);
-            wait_post_action(
-                wait_ms,
-                deadline,
-                timeout_ms,
-                cancel,
-                esc_guard.esc_seq_at_start,
-            )?;
-            res.matched_text = Some(chosen.text.clone());
-            res.matched_bbox = Some(chosen.bbox);
-            res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
-            serialize_to_json(&res)
+            match effective_scope {
+                ActionScope::Window => {
+                    let Some(hwnd) = hwnd_opt else {
+                        return Err(AppError::invalid_arg(
+                            "click_text() with scope='window' requires 'hwnd' (pass scope='screen' to locate and click text on the full screen)",
+                        ));
+                    };
+                    let found = find_text_on_target(
+                        TargetHandle::Hwnd(hwnd),
+                        &text,
+                        region,
+                        lang.as_deref(),
+                        exact,
+                        wait_timeout_ms,
+                        100,
+                        view.as_deref(),
+                        allow_screen_fallback,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard,
+                        images,
+                        views,
+                    )?;
+                    let Some(chosen) = found.matches.get(index) else {
+                        let reason = if found.timed_out {
+                            format!(
+                                "click_text timed out after {wait_timeout_ms}ms waiting for '{text}' (found {} matches)",
+                                found.matches.len()
+                            )
+                        } else {
+                            format!(
+                                "click_text could not find match index {index} for '{text}' (found {} matches)",
+                                found.matches.len()
+                            )
+                        };
+                        return Err(AppError::not_found(reason));
+                    };
+                    let [px, py] = chosen.center;
+                    let before_popups = list_popups_for_window(hwnd);
+                    let (_, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
+                        parsed_mode,
+                        hwnd,
+                        no_foreground,
+                        input_prefs,
+                        turn_lease,
+                    );
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let mut res = clear_sticky_if_foreground_lost(
+                        input::win_click_with_context(
+                            hwnd,
+                            px,
+                            py,
+                            &button,
+                            clicks,
+                            effective_mode_str,
+                            modifiers.as_deref(),
+                            None,
+                            Some(deadline),
+                            Some(cancel),
+                            Some(turn_lease),
+                            &mut exec_state.cleanup_errors,
+                        ),
+                        hwnd,
+                        input_prefs,
+                    )?;
+                    tag_adaptive_fg(&mut res, adaptive_fg);
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    res.matched_text = Some(chosen.text.clone());
+                    res.matched_bbox = Some(chosen.bbox);
+                    res.popups = diff_new_popups(&before_popups, &list_popups_for_window(hwnd));
+                    serialize_to_json(&res)
+                }
+                ActionScope::Screen => {
+                    let found = find_text_on_screen(
+                        hwnd_opt,
+                        &text,
+                        region,
+                        lang.as_deref(),
+                        exact,
+                        wait_timeout_ms,
+                        100,
+                        view.as_deref(),
+                        allow_screen_fallback,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard,
+                        images,
+                        views,
+                    )?;
+                    let Some(chosen) = found.matches.get(index) else {
+                        let reason = if found.timed_out {
+                            format!(
+                                "click_text timed out after {wait_timeout_ms}ms waiting for '{text}' (found {} matches)",
+                                found.matches.len()
+                            )
+                        } else {
+                            format!(
+                                "click_text could not find match index {index} for '{text}' (found {} matches)",
+                                found.matches.len()
+                            )
+                        };
+                        return Err(AppError::not_found(reason));
+                    };
+                    let [sx, sy] = chosen.center;
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let mut res = input::screen_click_with_context(
+                        sx,
+                        sy,
+                        &button,
+                        clicks,
+                        modifiers.as_deref(),
+                        Some(deadline),
+                        Some(cancel),
+                        Some(turn_lease),
+                        &mut exec_state.cleanup_errors,
+                    )?;
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    res.matched_text = Some(chosen.text.clone());
+                    res.matched_bbox = Some(chosen.bbox);
+                    serialize_to_json(&res)
+                }
+            }
         }
         HostFunction::WinMouse => {
-            let hwnd = ext.req_hwnd("hwnd")?;
+            let hwnd_opt = ext.req_nullable_hwnd("hwnd")?;
             let x_f = ext.req_f64("x")?;
             let y_f = ext.req_f64("y")?;
             let action = ext.default_str("action")?;
@@ -590,15 +798,18 @@ pub(crate) fn dispatch(
             let modifiers = ext.opt_str_or_str_list("modifiers")?;
             let expected_title = ext.opt_str("expected_title")?;
             let wait_ms = ext.default_u64("wait_ms")?;
+            let scope_raw = ext.default_str("scope")?;
             ext.finish()?;
 
+            let scope = ActionScope::parse(&scope_raw)?;
             let parsed_mode = input::parse_input_mode(&mode)?;
             let has_modifiers = match modifiers.as_deref() {
                 Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
                 None => false,
             };
             if no_foreground
-                && (parsed_mode == InputMode::Foreground
+                && (scope == ActionScope::Screen
+                    || parsed_mode == InputMode::Foreground
                     || (parsed_mode == InputMode::Auto && has_modifiers))
             {
                 return Err(AppError::guardrail(
@@ -606,48 +817,129 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
-            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
-                parsed_mode,
-                hwnd,
-                no_foreground,
-                input_prefs,
-                turn_lease,
-            );
-            let [px, py] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, effective_mode)?;
-            esc_guard.check_not_aborted()?;
-            mark_effects_possible(exec_state);
-            let mut res = clear_sticky_if_foreground_lost(
-                input::win_mouse_with_context(
-                    hwnd,
-                    px,
-                    py,
-                    &action,
-                    &button,
-                    effective_mode_str,
-                    modifiers.as_deref(),
-                    expected_title.as_deref(),
-                    Some(deadline),
-                    Some(cancel),
-                    turn_lease,
-                    &mut exec_state.cleanup_errors,
-                ),
-                hwnd,
-                input_prefs,
+            let (effective_mode, effective_mode_str, adaptive_fg) = if let Some(h) =
+                hwnd_opt.filter(|_| scope == ActionScope::Window)
+            {
+                resolve_effective_input_mode(parsed_mode, h, no_foreground, input_prefs, turn_lease)
+            } else {
+                (InputMode::Foreground, "foreground", false)
+            };
+            let resolved = resolve_input_point_with_scope(
+                views,
+                view.as_deref(),
+                hwnd_opt,
+                x_f,
+                y_f,
+                effective_mode,
+                scope,
+                "win_mouse",
             )?;
-            tag_adaptive_fg(&mut res, adaptive_fg);
-            record_action_telemetry(telemetry, exec_state, &res);
-            wait_post_action(
-                wait_ms,
-                deadline,
-                timeout_ms,
-                cancel,
-                esc_guard.esc_seq_at_start,
-            )?;
-            serialize_to_json(&res)
+            match resolved {
+                ResolvedInputPoint::WindowLocal { hwnd, x: px, y: py } => {
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let mut res = clear_sticky_if_foreground_lost(
+                        input::win_mouse_with_context(
+                            hwnd,
+                            px,
+                            py,
+                            &action,
+                            &button,
+                            effective_mode_str,
+                            modifiers.as_deref(),
+                            expected_title.as_deref(),
+                            Some(deadline),
+                            Some(cancel),
+                            turn_lease,
+                            &mut exec_state.cleanup_errors,
+                        ),
+                        hwnd,
+                        input_prefs,
+                    )?;
+                    tag_adaptive_fg(&mut res, adaptive_fg);
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    serialize_to_json(&res)
+                }
+                ResolvedInputPoint::Screen {
+                    x: sx,
+                    y: sy,
+                    anchor_hwnd,
+                    inside_anchor,
+                } => {
+                    if no_foreground {
+                        return Err(AppError::guardrail(
+                            "foreground_disabled",
+                            "Foreground takeover mode is disabled because --no-foreground is active",
+                        ));
+                    }
+                    let is_down = matches!(
+                        action.trim().to_ascii_lowercase().as_str(),
+                        "down" | "press"
+                    );
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let res = if is_down
+                        && inside_anchor
+                        && !turn_lease.has_held_mouse()
+                        && let Some(hwnd) = anchor_hwnd
+                    {
+                        input_prefs.record_explicit_foreground(hwnd);
+                        turn_lease.set_keep_focus(input_prefs.should_keep_focus(hwnd));
+                        let live = query_live_window_geometry(hwnd);
+                        let px = sx.saturating_sub(live.rect.x);
+                        let py = sy.saturating_sub(live.rect.y);
+                        clear_sticky_if_foreground_lost(
+                            input::win_mouse_with_context(
+                                hwnd,
+                                px,
+                                py,
+                                &action,
+                                &button,
+                                "foreground",
+                                modifiers.as_deref(),
+                                expected_title.as_deref(),
+                                Some(deadline),
+                                Some(cancel),
+                                turn_lease,
+                                &mut exec_state.cleanup_errors,
+                            ),
+                            hwnd,
+                            input_prefs,
+                        )?
+                    } else {
+                        input::screen_mouse_with_context(
+                            sx,
+                            sy,
+                            &action,
+                            &button,
+                            modifiers.as_deref(),
+                            Some(deadline),
+                            Some(cancel),
+                            turn_lease,
+                            &mut exec_state.cleanup_errors,
+                        )?
+                    };
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    serialize_to_json(&res)
+                }
+            }
         }
         HostFunction::WinDrag => {
-            let hwnd = ext.req_hwnd("hwnd")?;
+            let hwnd_opt = ext.req_nullable_hwnd("hwnd")?;
             let x1_f = ext.req_f64("x1")?;
             let y1_f = ext.req_f64("y1")?;
             let x2_f = ext.req_f64("x2")?;
@@ -661,15 +953,18 @@ pub(crate) fn dispatch(
             let verify_region = ext.opt_rect("verify_region")?;
             let wait_ms = ext.default_u64("wait_ms")?;
             let modifiers = ext.opt_str_or_str_list("modifiers")?;
+            let scope_raw = ext.default_str("scope")?;
             ext.finish()?;
 
+            let scope = ActionScope::parse(&scope_raw)?;
             let parsed_mode = input::parse_input_mode(&mode)?;
             let has_modifiers = match modifiers.as_deref() {
                 Some(m) => !input::parse_modifier_keys(m)?.is_empty(),
                 None => false,
             };
             if no_foreground
-                && (parsed_mode == InputMode::Foreground
+                && (scope == ActionScope::Screen
+                    || parsed_mode == InputMode::Foreground
                     || (parsed_mode == InputMode::Auto && has_modifiers))
             {
                 return Err(AppError::guardrail(
@@ -677,65 +972,58 @@ pub(crate) fn dispatch(
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
-            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
-                parsed_mode,
-                hwnd,
-                no_foreground,
-                input_prefs,
-                turn_lease,
-            );
-            let [px1, py1] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x1_f, y1_f, effective_mode)?;
-            let [px2, py2] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x2_f, y2_f, effective_mode)?;
-            let phys_verify =
-                resolve_verify_region_with_view(views, view.as_deref(), hwnd, verify_region)?;
-            let baseline = capture_verify_baseline(
-                hwnd,
-                phys_verify,
-                allow_screen_fallback,
-                deadline,
-                cancel,
+            let (effective_mode, effective_mode_str, adaptive_fg) = if let Some(h) =
+                hwnd_opt.filter(|_| scope == ActionScope::Window)
+            {
+                resolve_effective_input_mode(parsed_mode, h, no_foreground, input_prefs, turn_lease)
+            } else {
+                (InputMode::Foreground, "foreground", false)
+            };
+            let start = resolve_input_point_with_scope(
+                views,
+                view.as_deref(),
+                hwnd_opt,
+                x1_f,
+                y1_f,
+                effective_mode,
+                scope,
+                "win_drag",
             )?;
-            esc_guard.check_not_aborted()?;
-            mark_effects_possible(exec_state);
-            let mut res = clear_sticky_if_foreground_lost(
-                input::win_drag_with_context(
-                    hwnd,
-                    px1,
-                    py1,
-                    px2,
-                    py2,
-                    &button,
-                    steps,
-                    step_delay_ms,
-                    effective_mode_str,
-                    modifiers.as_deref(),
-                    expected_title.as_deref(),
-                    Some(deadline),
-                    Some(cancel),
-                    Some(turn_lease),
-                    &mut exec_state.cleanup_errors,
-                ),
-                hwnd,
-                input_prefs,
+            let end = resolve_input_point_with_scope(
+                views,
+                view.as_deref(),
+                hwnd_opt,
+                x2_f,
+                y2_f,
+                effective_mode,
+                scope,
+                "win_drag",
             )?;
-            tag_adaptive_fg(&mut res, adaptive_fg);
-            record_action_telemetry(telemetry, exec_state, &res);
-
-            if let Some(ref base) = baseline {
-                let (mut verified, mut changed_px) = poll_verify_change(
-                    hwnd,
-                    base,
-                    allow_screen_fallback,
-                    deadline,
-                    timeout_ms,
-                    cancel,
-                    esc_guard.esc_seq_at_start,
-                )?;
-                if !verified && parsed_mode == InputMode::Auto && res.tier == 2 && !no_foreground {
+            match (start, end) {
+                (
+                    ResolvedInputPoint::WindowLocal {
+                        hwnd,
+                        x: px1,
+                        y: py1,
+                    },
+                    ResolvedInputPoint::WindowLocal { x: px2, y: py2, .. },
+                ) => {
+                    let phys_verify = resolve_verify_region_with_view(
+                        views,
+                        view.as_deref(),
+                        hwnd,
+                        verify_region,
+                    )?;
+                    let baseline = capture_verify_baseline(
+                        hwnd,
+                        phys_verify,
+                        allow_screen_fallback,
+                        deadline,
+                        cancel,
+                    )?;
                     esc_guard.check_not_aborted()?;
-                    res = clear_sticky_if_foreground_lost(
+                    mark_effects_possible(exec_state);
+                    let mut res = clear_sticky_if_foreground_lost(
                         input::win_drag_with_context(
                             hwnd,
                             px1,
@@ -745,7 +1033,7 @@ pub(crate) fn dispatch(
                             &button,
                             steps,
                             step_delay_ms,
-                            "foreground",
+                            effective_mode_str,
                             modifiers.as_deref(),
                             expected_title.as_deref(),
                             Some(deadline),
@@ -756,37 +1044,193 @@ pub(crate) fn dispatch(
                         hwnd,
                         input_prefs,
                     )?;
+                    tag_adaptive_fg(&mut res, adaptive_fg);
                     record_action_telemetry(telemetry, exec_state, &res);
-                    let (fg_verified, fg_changed) = poll_verify_change(
-                        hwnd,
-                        base,
-                        allow_screen_fallback,
+
+                    if let Some(ref base) = baseline {
+                        let (mut verified, mut changed_px) = poll_verify_change(
+                            hwnd,
+                            base,
+                            allow_screen_fallback,
+                            deadline,
+                            timeout_ms,
+                            cancel,
+                            esc_guard.esc_seq_at_start,
+                        )?;
+                        if !verified
+                            && parsed_mode == InputMode::Auto
+                            && res.tier == 2
+                            && !no_foreground
+                        {
+                            esc_guard.check_not_aborted()?;
+                            res = clear_sticky_if_foreground_lost(
+                                input::win_drag_with_context(
+                                    hwnd,
+                                    px1,
+                                    py1,
+                                    px2,
+                                    py2,
+                                    &button,
+                                    steps,
+                                    step_delay_ms,
+                                    "foreground",
+                                    modifiers.as_deref(),
+                                    expected_title.as_deref(),
+                                    Some(deadline),
+                                    Some(cancel),
+                                    Some(turn_lease),
+                                    &mut exec_state.cleanup_errors,
+                                ),
+                                hwnd,
+                                input_prefs,
+                            )?;
+                            record_action_telemetry(telemetry, exec_state, &res);
+                            let (fg_verified, fg_changed) = poll_verify_change(
+                                hwnd,
+                                base,
+                                allow_screen_fallback,
+                                deadline,
+                                timeout_ms,
+                                cancel,
+                                esc_guard.esc_seq_at_start,
+                            )?;
+                            verified = fg_verified;
+                            changed_px = fg_changed;
+                            if fg_verified {
+                                input_prefs.record_foreground_fallback(hwnd);
+                                turn_lease.set_keep_focus(true);
+                            }
+                        }
+                        res.verified = Some(verified);
+                        res.changed_pixels = Some(changed_px);
+                    }
+                    wait_post_action(
+                        wait_ms,
                         deadline,
                         timeout_ms,
                         cancel,
                         esc_guard.esc_seq_at_start,
                     )?;
-                    verified = fg_verified;
-                    changed_px = fg_changed;
-                    if fg_verified {
-                        input_prefs.record_foreground_fallback(hwnd);
-                        turn_lease.set_keep_focus(true);
-                    }
+                    serialize_to_json(&res)
                 }
-                res.verified = Some(verified);
-                res.changed_pixels = Some(changed_px);
+                (
+                    ResolvedInputPoint::Screen {
+                        x: sx1,
+                        y: sy1,
+                        anchor_hwnd,
+                        inside_anchor,
+                    },
+                    ResolvedInputPoint::Screen { x: sx2, y: sy2, .. },
+                ) => {
+                    if no_foreground {
+                        return Err(AppError::guardrail(
+                            "foreground_disabled",
+                            "Foreground takeover mode is disabled because --no-foreground is active",
+                        ));
+                    }
+                    if let (Some(hwnd), true) = (anchor_hwnd, inside_anchor) {
+                        input_prefs.record_explicit_foreground(hwnd);
+                        turn_lease.set_keep_focus(input_prefs.should_keep_focus(hwnd));
+                        let live = query_live_window_geometry(hwnd);
+                        let px1 = sx1.saturating_sub(live.rect.x);
+                        let py1 = sy1.saturating_sub(live.rect.y);
+                        let px2 = sx2.saturating_sub(live.rect.x);
+                        let py2 = sy2.saturating_sub(live.rect.y);
+                        let phys_verify = resolve_verify_region_with_view(
+                            views,
+                            view.as_deref(),
+                            hwnd,
+                            verify_region,
+                        )?;
+                        let baseline = capture_verify_baseline(
+                            hwnd,
+                            phys_verify,
+                            allow_screen_fallback,
+                            deadline,
+                            cancel,
+                        )?;
+                        esc_guard.check_not_aborted()?;
+                        mark_effects_possible(exec_state);
+                        let mut res = clear_sticky_if_foreground_lost(
+                            input::win_drag_with_context(
+                                hwnd,
+                                px1,
+                                py1,
+                                px2,
+                                py2,
+                                &button,
+                                steps,
+                                step_delay_ms,
+                                "foreground",
+                                modifiers.as_deref(),
+                                expected_title.as_deref(),
+                                Some(deadline),
+                                Some(cancel),
+                                Some(turn_lease),
+                                &mut exec_state.cleanup_errors,
+                            ),
+                            hwnd,
+                            input_prefs,
+                        )?;
+                        record_action_telemetry(telemetry, exec_state, &res);
+                        if let Some(ref base) = baseline {
+                            let (verified, changed_px) = poll_verify_change(
+                                hwnd,
+                                base,
+                                allow_screen_fallback,
+                                deadline,
+                                timeout_ms,
+                                cancel,
+                                esc_guard.esc_seq_at_start,
+                            )?;
+                            res.verified = Some(verified);
+                            res.changed_pixels = Some(changed_px);
+                        }
+                        wait_post_action(
+                            wait_ms,
+                            deadline,
+                            timeout_ms,
+                            cancel,
+                            esc_guard.esc_seq_at_start,
+                        )?;
+                        return serialize_to_json(&res);
+                    }
+                    if verify_region.is_some() {
+                        return Err(AppError::invalid_arg(
+                            "win_drag(verify_region=...) requires a target window inside bounds",
+                        ));
+                    }
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let res = input::screen_drag_with_context(
+                        sx1,
+                        sy1,
+                        sx2,
+                        sy2,
+                        &button,
+                        steps,
+                        step_delay_ms,
+                        modifiers.as_deref(),
+                        Some(deadline),
+                        Some(cancel),
+                        Some(turn_lease),
+                        &mut exec_state.cleanup_errors,
+                    )?;
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    serialize_to_json(&res)
+                }
+                _ => unreachable!("start and end resolve under the same scope"),
             }
-            wait_post_action(
-                wait_ms,
-                deadline,
-                timeout_ms,
-                cancel,
-                esc_guard.esc_seq_at_start,
-            )?;
-            serialize_to_json(&res)
         }
         HostFunction::WinScroll => {
-            let hwnd = ext.req_hwnd("hwnd")?;
+            let hwnd_opt = ext.req_nullable_hwnd("hwnd")?;
             let x_f = ext.req_f64("x")?;
             let y_f = ext.req_f64("y")?;
             let delta_y = ext.default_i32("delta_y")?;
@@ -795,58 +1239,98 @@ pub(crate) fn dispatch(
             let view = ext.opt_view_id("view")?;
             let expected_title = ext.opt_str("expected_title")?;
             let wait_ms = ext.default_u64("wait_ms")?;
+            let scope_raw = ext.default_str("scope")?;
             ext.finish()?;
 
+            let scope = ActionScope::parse(&scope_raw)?;
             let parsed_mode = input::parse_input_mode(&mode)?;
-            if no_foreground && parsed_mode == InputMode::Foreground {
+            if no_foreground
+                && (scope == ActionScope::Screen || parsed_mode == InputMode::Foreground)
+            {
                 return Err(AppError::guardrail(
                     "foreground_disabled",
                     "Foreground takeover mode is disabled because --no-foreground is active",
                 ));
             }
-            let (effective_mode, effective_mode_str, adaptive_fg) = resolve_effective_input_mode(
-                parsed_mode,
-                hwnd,
-                no_foreground,
-                input_prefs,
-                turn_lease,
-            );
-            let [px, py] =
-                resolve_point_with_view(views, view.as_deref(), hwnd, x_f, y_f, effective_mode)?;
-            esc_guard.check_not_aborted()?;
-            mark_effects_possible(exec_state);
-            let mut res = clear_sticky_if_foreground_lost(
-                input::win_scroll_with_context(
-                    hwnd,
-                    px,
-                    py,
-                    delta_y,
-                    delta_x,
-                    effective_mode_str,
-                    expected_title.as_deref(),
-                    Some(deadline),
-                    Some(cancel),
-                    Some(turn_lease),
-                    &mut exec_state.cleanup_errors,
-                ),
-                hwnd,
-                input_prefs,
+            let (effective_mode, effective_mode_str, adaptive_fg) = if let Some(h) =
+                hwnd_opt.filter(|_| scope == ActionScope::Window)
+            {
+                resolve_effective_input_mode(parsed_mode, h, no_foreground, input_prefs, turn_lease)
+            } else {
+                (InputMode::Foreground, "foreground", false)
+            };
+            let resolved = resolve_input_point_with_scope(
+                views,
+                view.as_deref(),
+                hwnd_opt,
+                x_f,
+                y_f,
+                effective_mode,
+                scope,
+                "win_scroll",
             )?;
-            tag_adaptive_fg(&mut res, adaptive_fg);
-            telemetry.actions_count += 1;
-            if res.takeover_used {
-                telemetry.takeover_used = true;
-                telemetry.takeover_ms = telemetry.takeover_ms.saturating_add(res.takeover_ms);
+            match resolved {
+                ResolvedInputPoint::WindowLocal { hwnd, x: px, y: py } => {
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let mut res = clear_sticky_if_foreground_lost(
+                        input::win_scroll_with_context(
+                            hwnd,
+                            px,
+                            py,
+                            delta_y,
+                            delta_x,
+                            effective_mode_str,
+                            expected_title.as_deref(),
+                            Some(deadline),
+                            Some(cancel),
+                            Some(turn_lease),
+                            &mut exec_state.cleanup_errors,
+                        ),
+                        hwnd,
+                        input_prefs,
+                    )?;
+                    tag_adaptive_fg(&mut res, adaptive_fg);
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    serialize_to_json(&res)
+                }
+                ResolvedInputPoint::Screen { x: sx, y: sy, .. } => {
+                    if no_foreground {
+                        return Err(AppError::guardrail(
+                            "foreground_disabled",
+                            "Foreground takeover mode is disabled because --no-foreground is active",
+                        ));
+                    }
+                    esc_guard.check_not_aborted()?;
+                    mark_effects_possible(exec_state);
+                    let res = input::screen_scroll_with_context(
+                        sx,
+                        sy,
+                        delta_y,
+                        delta_x,
+                        Some(deadline),
+                        Some(cancel),
+                        Some(turn_lease),
+                        &mut exec_state.cleanup_errors,
+                    )?;
+                    record_action_telemetry(telemetry, exec_state, &res);
+                    wait_post_action(
+                        wait_ms,
+                        deadline,
+                        timeout_ms,
+                        cancel,
+                        esc_guard.esc_seq_at_start,
+                    )?;
+                    serialize_to_json(&res)
+                }
             }
-            record_completed_action(exec_state, &res);
-            wait_post_action(
-                wait_ms,
-                deadline,
-                timeout_ms,
-                cancel,
-                esc_guard.esc_seq_at_start,
-            )?;
-            serialize_to_json(&res)
         }
         HostFunction::WinPress => {
             let hwnd = ext.req_hwnd("hwnd")?;

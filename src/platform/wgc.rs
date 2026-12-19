@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    DISPLAYCONFIG_COLOR_ENCODING, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    DISPLAYCONFIG_COLOR_ENCODING, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -117,6 +117,12 @@ pub(crate) fn merge_clone_color_info(
 /// Falls back cleanly to standard SDR (`sdr_scale = 1.0`) if CCD APIs are unavailable.
 pub fn query_window_color_info(hwnd: HWND) -> MonitorColorInfo {
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    query_monitor_color_info(hmon)
+}
+
+/// Queries active HDR/WCG state and SDR white level for a specific `HMONITOR`.
+/// Falls back cleanly to standard SDR (`sdr_scale = 1.0`) if CCD APIs are unavailable.
+pub fn query_monitor_color_info(hmon: HMONITOR) -> MonitorColorInfo {
     if hmon.is_invalid() {
         return MonitorColorInfo::default();
     }
@@ -463,34 +469,10 @@ pub fn capture_wgc_window(hwnd: HWND, win_w: i32, win_h: i32) -> AppResult<Vec<u
     capture_wgc_window_with_color(hwnd, win_w, win_h, color_info)
 }
 
-pub(crate) fn capture_wgc_window_with_color(
-    hwnd: HWND,
-    win_w: i32,
-    win_h: i32,
+fn capture_wgc_item_bgra(
+    item: GraphicsCaptureItem,
     color_info: MonitorColorInfo,
-) -> AppResult<Vec<u8>> {
-    if win_w <= 0 || win_h <= 0 {
-        return Err(AppError::invalid_arg(
-            "WGC capture requires positive window dimensions",
-        ));
-    }
-
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
-
-    let supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
-    if !supported {
-        return Err(AppError::win32(
-            "Windows.Graphics.Capture is not supported on this system",
-        ));
-    }
-
-    let interop: IGraphicsCaptureItemInterop =
-        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .map_err(|e| AppError::win32(format!("WGC interop factory failed: {e}")))?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
-        .map_err(|e| AppError::win32(format!("WGC CreateForWindow failed: {e}")))?;
+) -> AppResult<(Vec<u8>, u32, u32)> {
     let item_size = item
         .Size()
         .map_err(|e| AppError::win32(format!("WGC item.Size() failed: {e}")))?;
@@ -630,6 +612,38 @@ pub(crate) fn capture_wgc_window_with_color(
 
     let _ = frame.Close();
     drop(cleanup);
+    Ok((bgra, tex_w, tex_h))
+}
+
+fn create_wgc_interop() -> AppResult<IGraphicsCaptureItemInterop> {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+    if !supported {
+        return Err(AppError::win32(
+            "Windows.Graphics.Capture is not supported on this system",
+        ));
+    }
+    windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .map_err(|e| AppError::win32(format!("WGC interop factory failed: {e}")))
+}
+
+pub(crate) fn capture_wgc_window_with_color(
+    hwnd: HWND,
+    win_w: i32,
+    win_h: i32,
+    color_info: MonitorColorInfo,
+) -> AppResult<Vec<u8>> {
+    if win_w <= 0 || win_h <= 0 {
+        return Err(AppError::invalid_arg(
+            "WGC capture requires positive window dimensions",
+        ));
+    }
+    let interop = create_wgc_interop()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
+        .map_err(|e| AppError::win32(format!("WGC CreateForWindow failed: {e}")))?;
+    let (bgra, tex_w, tex_h) = capture_wgc_item_bgra(item, color_info)?;
 
     let mut wr = RECT::default();
     let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
@@ -640,6 +654,41 @@ pub(crate) fn capture_wgc_window_with_color(
 
     Ok(align_wgc_bgra_to_window_rect(
         bgra, tex_w, tex_h, win_rect, ext_rect,
+    ))
+}
+
+/// Captures a single full-monitor frame of `hmon` using `Windows.Graphics.Capture` (WGC),
+/// with automatic HDR FP16 scRGB -> sRGB restoration.
+pub fn capture_wgc_monitor(hmon: HMONITOR, mon_w: i32, mon_h: i32) -> AppResult<Vec<u8>> {
+    let color_info = query_monitor_color_info(hmon);
+    capture_wgc_monitor_with_color(hmon, mon_w, mon_h, color_info)
+}
+
+pub(crate) fn capture_wgc_monitor_with_color(
+    hmon: HMONITOR,
+    mon_w: i32,
+    mon_h: i32,
+    color_info: MonitorColorInfo,
+) -> AppResult<Vec<u8>> {
+    if hmon.is_invalid() {
+        return Err(AppError::invalid_arg("WGC monitor handle is invalid"));
+    }
+    if mon_w <= 0 || mon_h <= 0 {
+        return Err(AppError::invalid_arg(
+            "WGC capture requires positive monitor dimensions",
+        ));
+    }
+    let interop = create_wgc_interop()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmon) }
+        .map_err(|e| AppError::win32(format!("WGC CreateForMonitor failed: {e}")))?;
+    let (bgra, tex_w, tex_h) = capture_wgc_item_bgra(item, color_info)?;
+    let target = Rect::new(0, 0, mon_w as u32, mon_h as u32);
+    Ok(align_wgc_bgra_to_window_rect(
+        bgra,
+        tex_w,
+        tex_h,
+        target,
+        Rect::new(0, 0, tex_w, tex_h),
     ))
 }
 
